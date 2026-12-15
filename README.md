@@ -107,6 +107,8 @@ pr_watch.py --color reply=bold+#f9e2af --color fix=208 --color title=none --save
 - Columns: `new` (●), `repo`, `pr`, `title`, `who`, `action`, `agent`, `age`.
 - Width `0` means "fill the rest". Defaults: pr 5, title 34, who 10, age 4, action fills.
   `--width action=60` sets both tables; `--width you.action=80` or `notyou.title=20` sets one.
+- In a pane too narrow for these widths, the widest columns shrink until the table fits. The saved widths
+  are kept, so a wider pane shows them again.
 - Colour keys:
   - `header`, `columns`: the title line and the column names;
   - `you`, `notyou`: the section headings;

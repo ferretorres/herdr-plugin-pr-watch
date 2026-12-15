@@ -629,11 +629,25 @@ def display_settings(args, cfg):
     return d
 
 
+MIN_FILL, MIN_COL = 8, 4  # the narrowest a fill column gets, and the narrowest a fixed column is shrunk to
+
+
 def layout(columns, widths, width):
-    """[(name, x, width)]: fixed columns first, the 0-width ones share what is left."""
+    """[(name, x, width)]: fixed columns first, the 0-width ones share what is left.
+    When the widths ask for more than `width`, the widest fixed columns give way first, so the table still
+    fits. `widths` itself is not changed: a wider pane shows the columns as saved."""
     w = {c: widths.get(c, COLUMNS[c][1]) for c in columns}
     fill = [c for c in columns if w[c] == 0]
-    rest = max(8, (width - sum(w[c] + 1 for c in columns if w[c]) - len(fill)) // max(1, len(fill)))
+    # One separator for every column, as `rest` counts them: the column after the table stays free.
+    over = sum(w.values()) + MIN_FILL * len(fill) + len(columns) - width
+    while over > 0:
+        widest = max((c for c in columns if w[c] > MIN_COL), key=w.get, default=None)
+        if widest is None:
+            break  # even the smallest table is wider than this: the caller cuts the lines
+        take = min(over, w[widest] - MIN_COL, max(1, w[widest] // 4))
+        w[widest] -= take
+        over -= take
+    rest = max(MIN_FILL, (width - sum(w[c] + 1 for c in columns if w[c]) - len(fill)) // max(1, len(fill)))
     out, x = [], 0
     for c in columns:
         out.append((c, x, w[c] or rest))
@@ -732,7 +746,8 @@ def build(prs, me, rebases, colour, width, d=DISPLAY, selected=None, need_count=
 
 def render(prs, me, rebases, colour, width=None, d=DISPLAY, need_count=None):
     width = width or shutil.get_terminal_size((120, 40)).columns
-    return "\n".join(build(prs, me, rebases, colour, width, d, need_count=need_count)[0])
+    lines = build(prs, me, rebases, colour, width, d, need_count=need_count)[0]
+    return "\n".join(cut_visible(line, width) for line in lines)
 
 
 def short_title(title, n):
@@ -904,10 +919,32 @@ def fetch_all(repos, args):
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\]8;;[^\x1b]*\x1b\\")
+VISIBLE = re.compile(f"({ANSI.pattern})|(.)", re.S)  # one code, or one character that takes room
 
 
 def strip_ansi(text):
     return ANSI.sub("", text)
+
+
+def cut_visible(line, n):
+    """The line cut to n visible characters. Colour and link codes take no room on screen, so they do not count,
+    and the ones after the cut are kept: a colour or a link opened before it is still closed."""
+    if len(line) <= n:
+        return line
+    out, room = [], n
+    for code, char in VISIBLE.findall(line):
+        if code:
+            out.append(code)
+        elif room > 0:
+            out.append(char)
+            room -= 1
+    return "".join(out)
+
+
+def paint(frame, cols):
+    """One full screen for --tui. Every line is cut to the pane, less its last column (as the footer is),
+    so a long line can't wrap and push the rest of the screen down."""
+    return "\033[H" + "\n".join(cut_visible(line, cols - 1) + "\033[K" for line in frame) + "\033[J"
 
 
 def selection_text(ys, frame, meta, top, divider_y):
@@ -1093,7 +1130,7 @@ def tui(args, d, repos, cfg):
                 for yy in range(min(lsel[:2]), max(lsel[:2]) + 1):
                     if 0 < yy < len(frame) - 1:
                         frame[yy] = "\033[7m" + strip_ansi(frame[yy]).ljust(cols - 1) + "\033[0m"
-            out.write("\033[H" + "\n".join(l + "\033[K" for l in frame) + "\033[J")
+            out.write(paint(frame, cols))
             out.flush()
 
             ready, _, _ = select.select([fd], [], [], 0.5)
