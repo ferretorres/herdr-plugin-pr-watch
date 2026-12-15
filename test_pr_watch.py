@@ -328,3 +328,53 @@ try:
 finally:
     pr_watch.run, pr_watch.agent_links = real_run, real_links
 print("ok")
+
+# A narrow pane: the widest columns shrink until the table fits, so no line is wider than the pane.
+# The saved widths are not changed: a wider pane shows them again.
+import copy
+from pr_watch import build, render
+ask1 = analyse(pr(commits=[(ME, "2026-01-01T00:00:00Z")],
+                  reviews=[(BOB, "COMMENTED", "2026-01-02T00:00:00Z", "could you rename the helper and split it in two?")]),
+               ME, False)
+ask1.number, ask1.repo = 652, "o/r"
+ask1.title = "fix/4922: round prices per line, not per order, and keep the totals in sync"
+ask1.agents = [{"pane": "p1", "agent": "claude", "status": "working", "match": "branch",
+                "where": "billing · fix/4922 round prices per line"}]
+wait1 = analyse(pr(commits=[(ME, "2026-01-01T00:00:00Z")], requested=[BOB]), ME, False)
+wait1.number, wait1.repo, wait1.title = 7, "o/r", "docs: say which widths are saved"
+PANES = (40, 60, 80, 100, 120)
+no_flags = {"columns": None, "width": None, "color": None, "group": None, "quotes": None}
+for flags in (no_flags, {**no_flags, "width": ["title=66", "you.action=84"]}):
+    d = display_settings(argparse.Namespace(**flags), {})
+    saved = copy.deepcopy(d)
+    for pane in PANES:
+        for colour in (False, True):
+            lines, _ = build([ask1, wait1], ME, {}, colour, pane, d, ("o/r", 652))
+            widest = max(len(strip_ansi(line)) for line in lines)
+            assert widest <= pane, f"pane {pane}: the widest line is {widest} ({flags['width'] or 'default widths'})"
+    assert d == saved, "the layout changed the saved widths"
+cols6 = ["new", "pr", "title", "action", "agent", "age"]
+for pane in PANES:
+    spec = layout(cols6, {"title": 66, "action": 84}, pane - 2)   # the tables are indented by 2
+    assert spec[-1][1] + spec[-1][2] < pane - 2, (pane, spec)     # the pane's last column stays free
+    assert min(w for n, _, w in spec if n != "new") >= 4, (pane, spec)   # still room for "#12…"
+assert {n: w for n, _, w in layout(cols6, {}, 38)}["action"] == 8   # the column that fills keeps its minimum
+wide = {"title": 66, "action": 84}
+as_saved = {n: w for n, _, w in layout(cols6, wide, 400)}
+assert as_saved["title"] == 66 and as_saved["action"] == 84 and as_saved["agent"] == 32, as_saved
+assert layout(cols6, wide, 38)[-1][1] < 38 and wide == {"title": 66, "action": 84}   # shrunk on screen only
+# A line with colour and link codes is cut to the pane; the codes after the cut stay, so what was opened is closed.
+from pr_watch import cut_visible, paint
+line = "\x1b[1m" + "x" * 50 + "\x1b[0m \x1b]8;;https://a\x1b\\link\x1b]8;;\x1b\\"
+cut = cut_visible(line, 20)
+assert strip_ansi(cut) == "x" * 20 and cut.endswith("\x1b[0m\x1b]8;;https://a\x1b\\\x1b]8;;\x1b\\"), cut
+assert cut_visible("short", 20) == "short" and cut_visible("x" * 50, 20) == "x" * 20
+# More columns than a 40-column pane can hold: the text report and the full-screen frame are still cut to fit.
+d = display_settings(argparse.Namespace(**{**no_flags, "columns": "new,repo,pr,title,who,action,agent,age"}), {})
+assert max(len(strip_ansi(line)) for line in render([ask1, wait1], ME, {}, True, 40, d).splitlines()) <= 40
+frame = [button_bar(True)[0]] + build([ask1, wait1], ME, {}, True, 40, d, ("o/r", 652))[0] + ["\x1b[2mfooter\x1b[0m"]
+assert max(len(strip_ansi(line)) for line in frame) > 40   # eight columns need more than 40
+shown = paint(frame, 40)
+assert shown.startswith("\x1b[H") and shown.endswith("\x1b[J") and len(shown.split("\n")) == len(frame)
+assert max(len(strip_ansi(line)) for line in shown.split("\n")) <= 39
+print("ok")
