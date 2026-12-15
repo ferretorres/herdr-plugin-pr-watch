@@ -473,11 +473,24 @@ assert kept(saved) == 34 and title_cell(frames[-1]) == "TITLE".ljust(16)
 frames, saved = run_tui(60, 14, drag(x, y, x - 3), d, [ask1, wait1])
 assert saved[-1]["display"]["table_widths"]["you"] == {"title": 13}, saved
 assert title_cell(frames[-1]) == "TITLE".ljust(13)
-# Narrower and back in one drag: the saved width is as it was.
+# Narrower and back in one drag: the saved widths are as they were. The table gets no width of its own from it,
+# so a width given later for both tables still reaches it.
 d = fresh()
 frames, saved = run_tui(60, 14, drag(x, y, x - 3)[:2] + drag(x, y, x + 2)[1:], d, [ask1, wait1])
-assert kept(saved) == 34, saved
+assert saved[-1]["display"]["table_widths"] == {"you": {}}, saved
 assert title_cell(frames[-3]) == "TITLE".ljust(13) and title_cell(frames[-1]) == "TITLE".ljust(16)
+# The same in a pane that shows the column at its saved width.
+d = fresh()
+x, y, shown = edge_of("title", "you", 100, d)
+frames, saved = run_tui(100, 14, drag(x, y, x - 3)[:2] + drag(x, y, x)[1:], d, [ask1, wait1])
+assert saved[-1]["display"]["table_widths"] == {"you": {}}, saved
+assert title_cell(frames[-3]) == "TITLE".ljust(31) and title_cell(frames[-1]) == "TITLE".ljust(34)
+# A table that had a width of its own keeps that one.
+d = display_settings(argparse.Namespace(**{**no_flags, "width": ["you.title=30"]}), {})
+x, y, shown = edge_of("title", "you", 60, d)
+assert shown == 16
+frames, saved = run_tui(60, 14, drag(x, y, x - 3)[:2] + drag(x, y, x + 2)[1:], d, [ask1, wait1])
+assert saved[-1]["display"]["table_widths"] == {"you": {"title": 30}}, saved
 # The column that fills has no saved width to keep: dragging its edge gives it one, as in a wide pane.
 d = fresh()
 x, y, shown = edge_of("action", "you", 60, d)
