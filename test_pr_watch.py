@@ -514,6 +514,12 @@ for whole in (f"#652 {ask2.title}", agent2, ask2.url, keys2):
     assert whole in said, (whole, panel)
 panel = detail_lines(row2, 200)
 assert panel[1] == f"#652 {ask2.title}" and panel[-2:] == [f"  {agent2}", f"  {ask2.url}    {keys2}"], panel
+# The link is never broken: where it does not fit beside the keys it has a line of its own, however long it is.
+assert f"  {ask2.url}" in detail_lines(row2, 40)
+ask2.url = "https://github.com/some-long-organisation/a-quite-long-repository-name/pull/12345"
+for pane in (40, 60, 100):
+    panel = detail_lines(next(m for m in build([ask2], ME, {}, True, pane, fresh())[1] if m and m[0] == "row"), pane)
+    assert f"  {ask2.url}" in panel and keys2 in " ".join(" ".join(panel).split()), (pane, panel)
 print("ok")
 
 # Output that goes to a file or a pipe has no pane to fit: every column keeps the width asked for.
@@ -567,6 +573,29 @@ for pane in PANES:
         assert shown_width(row[:row.index(action)]) == at, (pane, row)
 frames, _ = run_tui(60, 14, ["d"], fresh(), [wide1, wide2])
 assert max(shown_width(strip_ansi(line)) for frame in frames for line in frame) <= 59
+# The details panel wraps by columns as well: in a pane narrower than the title, all of it is there, on more
+# lines. So is a message with wide characters, whether it has spaces to break at or not.
+from pr_watch import wrap_shown
+squeezed = lambda text: "".join(text.split())
+assert wrap_shown("ab cd ef", 5) == ["ab cd", "ef"] and wrap_shown("", 5, "  ") == ["  "]
+assert wrap_shown("修复价格 ab", 9, "  ") == ["  修复价", "  格 ab"]
+for text in (wide1.title, "🚀 ship 修复价格按行四舍五入 the rounding fix ✅✅ today"):
+    for room in range(4, 70):
+        lines = wrap_shown(text, room, "  ")
+        assert max(map(shown_width, lines)) <= room and squeezed("".join(lines)) == squeezed(text), (room, lines)
+frames, _ = run_tui(40, 20, ["d"], fresh(), [wide1, wide2])
+assert max(shown_width(strip_ansi(line)) for frame in frames for line in frame) <= 39
+assert squeezed(f"#652 {wide1.title}") in squeezed("".join(strip_ansi(line) for line in frames[-1])), frames[-1]
+said1 = "请把这个辅助函数改名并拆成两个然后再合并不要忘记更新测试和文档谢谢 ✅ then rebase 🚀🚀 and push it again 🙏 ok?"
+wide3 = analyse(pr(commits=[(ME, "2026-01-01T00:00:00Z")], reviews=[(BOB, "COMMENTED", "2026-01-02T00:00:00Z", said1)]),
+                ME, False)
+wide3.number, wide3.repo, wide3.title = 8, "o/r", wide2.title
+for pane in PANES:
+    row3 = next(m for m in build([wide3], ME, {}, True, pane, fresh())[1] if m and m[0] == "row")
+    panel = detail_lines(row3, pane)[1:]   # without its top line, the grip to drag
+    assert row3[4] and max(map(shown_width, panel)) <= pane - 1, (pane, panel)
+    for whole in (f"#8 {wide3.title}", said1):
+        assert squeezed(whole) in squeezed("".join(panel)), (pane, whole, panel)
 # Lines selected by a drag are shown in reverse, padded to the pane: by columns too, so nothing of them is cut.
 y = 2 + next(i for i, m in enumerate(build([wide1, wide2], ME, {}, True, 60, fresh())[1]) if m and m[0] == "row")
 frames, _ = run_tui(60, 14, drag(5, y, 5)[:1] + [f"\x1b[<32;5;{y + 1}M", f"\x1b[<0;5;{y + 1}m"], fresh(), [wide1, wide2])
