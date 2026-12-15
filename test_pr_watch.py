@@ -489,3 +489,20 @@ frames, _ = run_tui(100, 10, [], fresh(), [long1])
 quoted = next(strip_ansi(line) for line in frames[-1] if "“" in line)
 assert len(quoted) == 99 and quoted.endswith("…"), quoted
 print("ok")
+
+# The details panel is where everything is read in full: in a narrow pane the title, the agent and the link
+# wrap as the action and the message do, so nothing is cut. In a pane wide enough they are single lines.
+from pr_watch import detail_lines
+ask2 = copy.copy(ask1)
+ask2.url = "https://github.com/o/r/pull/652"
+row2 = next(m for m in build([ask2], ME, {}, True, 40, fresh())[1] if m and m[0] == "row")
+panel = detail_lines(row2, 40)[1:]   # without its top line, the grip to drag
+assert max(map(len, panel)) <= 39, panel
+said = " ".join(" ".join(panel).split())
+agent2 = "agent: billing · fix/4922 round prices per line — claude, working (pane p1, matched by branch)"
+keys2 = "(enter: open · g: go to agent · s: snooze · esc: close)"
+for whole in (f"#652 {ask2.title}", agent2, ask2.url, keys2):
+    assert whole in said, (whole, panel)
+panel = detail_lines(row2, 200)
+assert panel[1] == f"#652 {ask2.title}" and panel[-2:] == [f"  {agent2}", f"  {ask2.url}    {keys2}"], panel
+print("ok")
