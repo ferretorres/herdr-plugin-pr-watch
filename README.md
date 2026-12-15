@@ -110,6 +110,7 @@ pr_watch.py --color reply=bold+#f9e2af --color fix=208 --color title=none --save
 - In a pane too narrow for these widths, the widest columns shrink until the table fits. The saved widths
   are kept, so a wider pane shows them again. Dragging the edge of a shrunk column there can make it narrower
   (the width you see is saved), not wider: the pane has no room, and the saved width stays.
+  Output that goes to a file or a pipe is not fitted to anything: every column keeps its width.
 - Colour keys:
   - `header`, `columns`: the title line and the column names;
   - `you`, `notyou`: the section headings;

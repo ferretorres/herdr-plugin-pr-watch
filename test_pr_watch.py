@@ -513,3 +513,35 @@ for whole in (f"#652 {ask2.title}", agent2, ask2.url, keys2):
 panel = detail_lines(row2, 200)
 assert panel[1] == f"#652 {ask2.title}" and panel[-2:] == [f"  {agent2}", f"  {ask2.url}    {keys2}"], panel
 print("ok")
+
+# Output that goes to a file or a pipe has no pane to fit: every column keeps the width asked for.
+# On a terminal the same report is fitted to it.
+import io
+from pr_watch import full_width
+assert full_width(fresh()) == 92   # with the default columns, the narrowest pane where nothing shrinks
+assert [w for _, _, w in layout(cols6, {}, 92 - 2)] == [1, 5, 34, 8, 32, 4]
+assert [w for _, _, w in layout(cols6, {}, 91 - 2)] == [1, 5, 33, 8, 32, 4]
+d = display_settings(argparse.Namespace(**{**no_flags, "width": ["title=80", "notyou.action=100"]}), {})
+assert full_width(d) == 2 + (1 + 5 + 80 + 100 + 32 + 4) + 6
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def printed(stream):
+    real_stdout, sys.stdout = sys.stdout, stream
+    os.environ.update(COLUMNS="120", LINES="40")
+    try:
+        return render([ask1, wait1], ME, {}, False, d=d).splitlines()
+    finally:
+        sys.stdout = real_stdout
+        del os.environ["COLUMNS"], os.environ["LINES"]
+
+
+piped = [line.split("│") for line in printed(io.StringIO()) if "│TITLE" in line]
+assert [len(cell) for cell in piped[1][2:4]] == [80, 100], piped   # NOT YOU: the title and the action as asked
+assert [len(cell) for cell in piped[0][2:4]] == [80, 100], piped   # YOU: its action fills up to the same width
+assert max(map(len, printed(Terminal()))) <= 120
+print("ok")

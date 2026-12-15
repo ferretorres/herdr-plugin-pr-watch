@@ -744,8 +744,19 @@ def build(prs, me, rebases, colour, width, d=DISPLAY, selected=None, need_count=
     return lines, meta
 
 
+def full_width(d):
+    """The narrowest pane in which neither table has to shrink."""
+    def table(name):
+        widths = [widths_for(d, name).get(c, COLUMNS[c][1]) or MIN_FILL for c in d["columns"]]
+        return 2 + sum(widths) + len(widths)   # the indent, the columns, one separator after each
+    return max(table("you"), table("notyou"))
+
+
 def render(prs, me, rebases, colour, width=None, d=DISPLAY, need_count=None):
-    width = width or shutil.get_terminal_size((120, 40)).columns
+    if not width:
+        width = shutil.get_terminal_size((120, 40)).columns
+        if not sys.stdout.isatty():  # a file or a pipe has no edge to fit: the columns keep their widths
+            width = max(width, full_width(d))
     lines = build(prs, me, rebases, colour, width, d, need_count=need_count)[0]
     return "\n".join(cut_visible(line, width) for line in lines)
 
