@@ -972,7 +972,8 @@ def paint(frame, cols):
 
 
 def selection_text(ys, frame, meta, top, divider_y):
-    """Text for screen lines ys: table rows become the full PR text, panel and other lines are copied as shown."""
+    """Text for screen lines ys: table rows become the full PR text, panel and other lines are copied as `frame`
+    has them, which is whole where the pane cuts them."""
     out, done = [], set()
     for y in ys:
         line = top + y - 1
@@ -1172,11 +1173,12 @@ def tui(args, d, repos, cfg):
                 " · Y/A/y: copy · t: text · q" if mouse_on else
                 "MOUSE OFF: select and copy text with the mouse · m: mouse back on · y: copy · u: copy link · q")
             frame = [bar] + view + [""] * (body - len(view)) + extra + [f"\033[2m{footer[:cols - 1]}\033[0m"]
+            painted = list(frame)  # `frame` keeps every line whole: a selection is copied from it
             if lsel and lsel[0] != lsel[1]:
                 for yy in range(min(lsel[:2]), max(lsel[:2]) + 1):
                     if 0 < yy < len(frame) - 1:
-                        frame[yy] = "\033[7m" + fit(strip_ansi(frame[yy]), cols - 1) + "\033[0m"
-            out.write(paint(frame, cols))
+                        painted[yy] = "\033[7m" + fit(strip_ansi(frame[yy]), cols - 1) + "\033[0m"
+            out.write(paint(painted, cols))
             out.flush()
 
             ready, _, _ = select.select([fd], [], [], 0.5)

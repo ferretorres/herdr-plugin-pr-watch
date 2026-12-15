@@ -79,8 +79,9 @@ The herdr pane runs `pr_watch.py --tui --watch 300`:
   The list always keeps at least 4 lines. The wheel scrolls the panel when the pointer is over it.
 - `enter` opens the PR in your browser, `↑`/`↓` select, `r` refreshes now, `q` quits.
 - **Drag over lines to copy them**, as in a terminal. Rows in a table copy the whole PR: title, link, action,
-  and the full message with its link. Lines in the details panel copy as shown. The copy happens on release. A
-  click without moving still opens the details.
+  and the full message with its link. Lines in the details panel copy whole, also where the pane cuts them
+  on screen: the link, in a pane narrower than it. The copy happens on release. A click without moving
+  still opens the details.
 - The buttons on the first line copy as plain text, with nothing cut: `[⧉ copy YOU]` (or `Y`), `[⧉ copy all]` (`A`),
   `[⧉ copy row]` (`y`, the selected PR). `u` copies only the selected PR's link.
 - `[▤ text view]` (or `t`) leaves the tables and prints everything as plain text. The terminal can then select and
