@@ -1215,6 +1215,9 @@ def tui(args, d, repos, cfg):
                     elif drag and b in (0, 32):
                         d_table, col, start, shown, saved = drag
                         new = dragged_width(x - start, shown, saved)
+                        if new != saved:  # a new width is kept only as wide as this pane shows it
+                            fitted = layout(d["columns"], {**widths_for(d, d_table), col: new}, cols - 2)
+                            new = min(new, next(w for name, _, w in fitted if name == col))
                         if new != widths_for(d, d_table).get(col, COLUMNS[col][1]):
                             d["table_widths"][d_table][col] = new
                     elif b in (64, 65) and rows_idx:  # wheel
