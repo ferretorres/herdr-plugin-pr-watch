@@ -483,6 +483,15 @@ x, y, shown = edge_of("action", "you", 60, d)
 assert shown == 8
 frames, saved = run_tui(60, 14, drag(x, y, x + 6), d, [ask1, wait1])
 assert saved[-1]["display"]["table_widths"]["you"] == {"action": 14}, saved
+# No column can be dragged wider than the pane can show: the width saved is the one on screen, for a column
+# shown at its saved width and for the one that fills too. A wider pane must not find a width nobody saw.
+for pane in (60, 120):
+    for col, cell in (("pr", 1), ("action", 3)):
+        d = fresh()
+        x, y, _ = edge_of(col, "you", pane, d)
+        frames, saved = run_tui(pane, 14, drag(x, y, x + 30), d, [ask1, wait1])
+        header = next(strip_ansi(line) for line in frames[-1] if "TITLE" in line).split("│")
+        assert saved[-1]["display"]["table_widths"]["you"] == {col: len(header[cell])}, (pane, saved, header)
 # Every frame --tui paints fits the pane, with its last column free: here the button bar and the details
 # panel are wider than a 40-column pane.
 frames, _ = run_tui(40, 20, ["d"], fresh(), [ask1, wait1])
