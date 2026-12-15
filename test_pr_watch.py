@@ -389,12 +389,13 @@ print("ok")
 
 # --tui on a pseudo-terminal: the real loop, with the frames it paints kept instead of shown.
 import pty, sys
+copied = []   # every text --tui copied in run_tui, oldest first
 
 
 def run_tui(cols, rows, keys, d, prs):
     """Runs tui() in a cols x rows terminal and types `keys`, one after each frame that shows the tables.
-    Returns the frames it painted (each a list of lines) and every config it saved. Nothing reaches the
-    real config or the clipboard."""
+    Returns the frames it painted (each a list of lines) and every config it saved; what it copied is added
+    to `copied`. Nothing reaches the real config or the clipboard."""
     master, slave = pty.openpty()
     frames, saved, todo = [], [], list(keys) + ["q"]
 
@@ -413,7 +414,7 @@ def run_tui(cols, rows, keys, d, prs):
     sys.stdin, sys.stdout = types.SimpleNamespace(fileno=lambda: slave), Screen()
     pr_watch.fetch_all = lambda repos, args: (prs, ME, 0, {}, [])
     pr_watch.save_config = lambda cfg: saved.append(copy.deepcopy(cfg))
-    pr_watch.copy_to_clipboard = lambda text: True
+    pr_watch.copy_to_clipboard = lambda text: copied.append(text) or True
     os.environ.update(COLUMNS=str(cols), LINES=str(rows))
     try:
         pr_watch.tui(types.SimpleNamespace(watch=300, no_colour=False, no_notify=True), d, ["o/r"], {})
@@ -614,4 +615,17 @@ assert len(marked) == 2 and "#652" in marked[0] and [shown_width(line) for line 
 # The row ends in its age, which grows with the clock: the fixture's own age, as its 4-column cell shows it.
 assert marked[0].endswith(" " + fit(pr_watch.age("2026-01-02T00:00:00Z"), 4)), marked
 assert marked[1].rstrip().endswith("two?”"), marked
+print("ok")
+
+# Lines selected by a drag are copied whole, not as the pane shows them. The link in the details panel is longer
+# than a 40-column pane here: the selection is shown cut, with a … at its end, and the clipboard gets all of it.
+wait2 = copy.copy(wait1)
+wait2.url = "https://github.com/some-long-organisation/a-quite-long-repository-name/pull/12345"
+frames, _ = run_tui(40, 20, ["d"], fresh(), [wait2])
+y = 1 + next(i for i, line in enumerate(frames[-1]) if "https://" in strip_ansi(line))   # as the mouse reports it
+select2 = [f"\x1b[<0;5;{y}M", f"\x1b[<32;5;{y + 1}M", f"\x1b[<0;5;{y + 1}m"]   # press on it, one line down, release
+frames, _ = run_tui(40, 20, ["d"] + select2, fresh(), [wait2])
+marked = strip_ansi(frames[-2][y - 1])
+assert frames[-2][y - 1].startswith("\x1b[7m") and marked.endswith("…") and shown_width(marked) == 39, marked
+assert copied[-1].splitlines()[0] == wait2.url and "…" not in copied[-1], copied[-1]
 print("ok")
