@@ -1216,8 +1216,11 @@ def tui(args, d, repos, cfg):
                         cfg.setdefault("display", {}).setdefault("table_widths", {})[d_table] = d["table_widths"][d_table]
                         save_config(cfg)
                     elif drag and b in (0, 32):
-                        d_table, col, start, shown, saved, own = drag
-                        new = dragged_width(x - start, shown, saved)
+                        d_table, col, start, shown, saved, own, pressed = drag
+                        # At the cell of the press the widths are as the drag found them. The width under the
+                        # pointer can't tell: the press also takes a cell beside the bar, and a column that
+                        # fills has no saved width to compare with.
+                        new = saved if x == pressed else dragged_width(x - start, shown, saved)
                         if new != saved:  # a new width is kept only as wide as this pane shows it
                             fitted = layout(d["columns"], {**widths_for(d, d_table), col: new}, cols - 2)
                             new = min(new, next(w for name, _, w in fitted if name == col))
@@ -1235,7 +1238,7 @@ def tui(args, d, repos, cfg):
                         if edge:
                             col, cx, shown = edge[0]
                             drag = (table, col, 2 + cx, shown, widths_for(d, table).get(col, COLUMNS[col][1]),
-                                    col in d["table_widths"][table])
+                                    col in d["table_widths"][table], x)
                     elif lsel and b == 32:  # dragging a text selection
                         lsel[1] = max(1, min(y, rows_ - 2))
                     elif lsel and not down:  # release: copy what was selected, or act on a plain click
