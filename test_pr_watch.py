@@ -572,5 +572,7 @@ y = 2 + next(i for i, m in enumerate(build([wide1, wide2], ME, {}, True, 60, fre
 frames, _ = run_tui(60, 14, drag(5, y, 5)[:1] + [f"\x1b[<32;5;{y + 1}M", f"\x1b[<0;5;{y + 1}m"], fresh(), [wide1, wide2])
 marked = [strip_ansi(line) for line in frames[-2] if line.startswith("\x1b[7m")]
 assert len(marked) == 2 and "#652" in marked[0] and [shown_width(line) for line in marked] == [59, 59], marked
-assert marked[0].endswith(" 347d") and marked[1].rstrip().endswith("two?”"), marked
+# The row ends in its age, which grows with the clock: the fixture's own age, as its 4-column cell shows it.
+assert marked[0].endswith(" " + fit(pr_watch.age("2026-01-02T00:00:00Z"), 4)), marked
+assert marked[1].rstrip().endswith("two?”"), marked
 print("ok")
