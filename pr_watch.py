@@ -786,12 +786,13 @@ def notify(prs, rebases, me):
                     "-e", "end run", body], capture_output=True, timeout=10)
 
 
-def fit_height(text, rows):
+def fit_height(text, rows, cols):
     lines = text.splitlines()
     if len(lines) < rows:
         return text
     hidden = len(lines) - (rows - 2)
-    return "\n".join(lines[:rows - 2] + [f"… {hidden} more lines: enlarge the pane, or run without --watch"])
+    note = f"… {hidden} more lines: enlarge the pane, or run without --watch"
+    return "\n".join(lines[:rows - 2] + [cut_visible(note, cols)])
 
 
 def load_config():
@@ -1332,7 +1333,8 @@ def main():
             text = render(prs, me, rebases, sys.stdout.isatty() and not args.no_colour, d=d, need_count=need)
             if args.watch:  # fit the pane
                 print("\033[2J\033[H", end="")
-                text = fit_height(text, shutil.get_terminal_size((120, 40)).lines)
+                size = shutil.get_terminal_size((120, 40))
+                text = fit_height(text, size.lines, size.columns)
             print(text)
             if args.watch and fresh:  # something new that needs you appeared in this refresh
                 print("\a", end="", flush=True)

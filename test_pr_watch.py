@@ -98,8 +98,9 @@ print("ok")
 
 # Watch mode keeps the top (the summary) and says how much was cut.
 from pr_watch import fit_height
-assert fit_height("a\nb", 10) == "a\nb"
-assert fit_height("\n".join("abcdef"), 4).splitlines() == ["a", "b", "… 4 more lines: enlarge the pane, or run without --watch"]
+assert fit_height("a\nb", 10, 80) == "a\nb"
+assert fit_height("\n".join("abcdef"), 4, 80).splitlines() == ["a", "b", "… 4 more lines: enlarge the pane, or run without --watch"]
+assert fit_height("\n".join("abcdef"), 4, 40).splitlines()[-1] == "… 4 more lines: enlarge the pane, or ru…"   # 40 wide
 print("ok")
 
 # Rebase notes are read from any PR: "I rebased #645 and I'm rebasing #652 and #654" posted on #645.
