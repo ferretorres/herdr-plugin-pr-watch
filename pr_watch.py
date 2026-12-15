@@ -1054,6 +1054,15 @@ def copy_to_clipboard(text):
     return True
 
 
+def dragged_width(new, shown, saved):
+    """The width to keep for a column whose edge is dragged to `new` characters from its start.
+    `shown` and `saved` are its widths on screen and in the settings when the drag began. They differ when the
+    pane is too narrow for the table. The column can still be made narrower there, and what is on screen is
+    what is kept. It can't be made wider, so the saved width stays: the narrow pane's width must not replace it."""
+    new = max(2, new)
+    return saved if 0 < shown < saved and new >= shown else new
+
+
 def what_table(row_meta):
     return "you" if row_meta[2] else "notyou"   # ("row", pr, needs, text, ask)
 
@@ -1168,16 +1177,18 @@ def tui(args, d, repos, cfg):
                         cfg.setdefault("display", {}).setdefault("table_widths", {})[d_table] = d["table_widths"][d_table]
                         save_config(cfg)
                     elif drag and b in (0, 32):
-                        d_table, col, start = drag
-                        d["table_widths"][d_table][col] = max(2, x - start)
+                        d_table, col, start, shown, saved = drag
+                        new = dragged_width(x - start, shown, saved)
+                        if new != widths_for(d, d_table).get(col, COLUMNS[col][1]):
+                            d["table_widths"][d_table][col] = new
                     elif b in (64, 65) and rows_idx:  # wheel
                         top = max(0, top + (3 if b == 65 else -3))
                     elif b == 0 and down and what and what[0] == "header":
                         _, table, spec = what
-                        edge = [(n, cx) for n, cx, w in spec if abs(x - (2 + cx + w)) <= 1]
+                        edge = [(n, cx, w) for n, cx, w in spec if abs(x - (2 + cx + w)) <= 1]
                         if edge:
-                            col, cx = edge[0]
-                            drag, d_table = (table, col, 2 + cx), table
+                            col, cx, shown = edge[0]
+                            drag = (table, col, 2 + cx, shown, widths_for(d, table).get(col, COLUMNS[col][1]))
                     elif lsel and b == 32:  # dragging a text selection
                         lsel[1] = max(1, min(y, rows_ - 2))
                     elif lsel and not down:  # release: copy what was selected, or act on a plain click
