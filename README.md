@@ -73,7 +73,8 @@ Requirements: herdr 0.9.1 or later, `python3` 3.9 or later, `gh`. No other packa
 The herdr pane runs `pr_watch.py --tui --watch 300`:
 
 - YOU and NOT YOU are separate tables, each with its own column header.
-- Drag a `│` in a header to resize that column for that table. The width is saved when you release.
+- Drag a `│` in a header to resize that column for that table. The width is saved when you release. A drag
+  that ends where it began saves no width: a table with none of its own still follows the one set for both.
 - Click a row, or press `d`, to see the full action, the whole message and the link. `esc` closes it.
   To resize the panel, drag its top line (`═══ drag to resize ═══`) or press `+` / `-`. The height is saved.
   The list always keeps at least 4 lines. The wheel scrolls the panel when the pointer is over it.
