@@ -108,7 +108,8 @@ pr_watch.py --color reply=bold+#f9e2af --color fix=208 --color title=none --save
 - Width `0` means "fill the rest". Defaults: pr 5, title 34, who 10, age 4, action fills.
   `--width action=60` sets both tables; `--width you.action=80` or `notyou.title=20` sets one.
 - In a pane too narrow for these widths, the widest columns shrink until the table fits. The saved widths
-  are kept, so a wider pane shows them again.
+  are kept, so a wider pane shows them again. Dragging the edge of a shrunk column there can make it narrower
+  (the width you see is saved), not wider: the pane has no room, and the saved width stays.
 - Colour keys:
   - `header`, `columns`: the title line and the column names;
   - `you`, `notyou`: the section headings;

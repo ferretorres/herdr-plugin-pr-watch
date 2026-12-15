@@ -378,3 +378,104 @@ shown = paint(frame, 40)
 assert shown.startswith("\x1b[H") and shown.endswith("\x1b[J") and len(shown.split("\n")) == len(frame)
 assert max(len(strip_ansi(line)) for line in shown.split("\n")) <= 39
 print("ok")
+
+# --tui on a pseudo-terminal: the real loop, with the frames it paints kept instead of shown.
+import pty, sys
+
+
+def run_tui(cols, rows, keys, d, prs):
+    """Runs tui() in a cols x rows terminal and types `keys`, one after each frame that shows the tables.
+    Returns the frames it painted (each a list of lines) and every config it saved."""
+    master, slave = pty.openpty()
+    frames, saved, todo = [], [], list(keys) + ["q"]
+
+    class Screen:
+        def write(self, text):
+            if text.startswith("\x1b[H"):
+                frames.append(text[3:].split("\n"))
+                assert len(frames) < 200, "the tables never showed"
+                # Before GitHub is read there are no tables yet: a key the loop ignores makes it paint again.
+                os.write(master, (todo.pop(0) if "YOU (" in text else "\0").encode())
+
+        def flush(self):
+            pass
+
+    real = sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config
+    sys.stdin, sys.stdout = types.SimpleNamespace(fileno=lambda: slave), Screen()
+    pr_watch.fetch_all = lambda repos, args: (prs, ME, 0, {}, [])
+    pr_watch.save_config = lambda cfg: saved.append(copy.deepcopy(cfg))
+    os.environ.update(COLUMNS=str(cols), LINES=str(rows))
+    try:
+        pr_watch.tui(types.SimpleNamespace(watch=300, no_colour=False, no_notify=True), d, ["o/r"], {})
+    finally:
+        sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config = real
+        del os.environ["COLUMNS"], os.environ["LINES"]
+        os.close(master), os.close(slave)
+    return frames, saved
+
+
+def edge_of(col, table, cols, d):
+    """Where --tui shows the right edge of a column in a table header (x and y as the mouse reports them),
+    and the width the column is shown at."""
+    meta = build([ask1, wait1], ME, {}, True, cols, d, ("o/r", 652))[1]
+    line = next(i for i, m in enumerate(meta) if m and m[0] == "header" and m[1] == table)
+    x, w = next((x, w) for name, x, w in meta[line][2] if name == col)
+    return 2 + x + w + 1, line + 2, w
+
+
+def drag(x, y, to):
+    return [f"\x1b[<0;{x};{y}M", f"\x1b[<32;{to};{y}M", f"\x1b[<0;{to};{y}m"]   # press, move, release
+
+
+def title_cell(frame):
+    header = next(strip_ansi(line) for line in frame if "TITLE" in line)   # the YOU table comes first
+    return header.split("│")[2]
+
+
+def fresh():
+    return display_settings(argparse.Namespace(**no_flags), {})
+
+
+def kept(saved):
+    """The title width of the YOU table in the last config saved (34 when it says nothing)."""
+    return saved[-1]["display"]["table_widths"]["you"].get("title", 34)
+
+
+# Dragging a column edge. In a pane wide enough for the saved widths, the edge follows the pointer.
+d = fresh()
+x, y, shown = edge_of("title", "you", 100, d)
+assert shown == 34
+frames, saved = run_tui(100, 14, drag(x, y, x + 1), d, [ask1, wait1])
+assert saved[-1]["display"]["table_widths"] == {"you": {"title": 35}}, saved
+assert title_cell(frames[-1]) == "TITLE".ljust(35)
+# In a narrow pane the title is shown at 16, not at its 34. One cell wider: the pane has no room for it,
+# so nothing changes on screen and the 34 stays saved (it is not replaced by what the narrow pane shows).
+d = fresh()
+x, y, shown = edge_of("title", "you", 60, d)
+assert shown == 16
+frames, saved = run_tui(60, 14, drag(x, y, x + 1), d, [ask1, wait1])
+assert kept(saved) == 34, saved
+assert widths_for(d, "you").get("title", 34) == 34 and title_cell(frames[-1]) == "TITLE".ljust(16)
+frames, saved = run_tui(60, 14, drag(x, y, x + 18), d, [ask1, wait1])   # nor does a long drag to the right
+assert kept(saved) == 34 and title_cell(frames[-1]) == "TITLE".ljust(16)
+# Narrower: the column follows the pointer, and what is on screen is what is saved.
+frames, saved = run_tui(60, 14, drag(x, y, x - 3), d, [ask1, wait1])
+assert saved[-1]["display"]["table_widths"]["you"] == {"title": 13}, saved
+assert title_cell(frames[-1]) == "TITLE".ljust(13)
+# Narrower and back in one drag: the saved width is as it was.
+d = fresh()
+frames, saved = run_tui(60, 14, drag(x, y, x - 3)[:2] + drag(x, y, x + 2)[1:], d, [ask1, wait1])
+assert kept(saved) == 34, saved
+assert title_cell(frames[-3]) == "TITLE".ljust(13) and title_cell(frames[-1]) == "TITLE".ljust(16)
+# The column that fills has no saved width to keep: dragging its edge gives it one, as in a wide pane.
+d = fresh()
+x, y, shown = edge_of("action", "you", 60, d)
+assert shown == 8
+frames, saved = run_tui(60, 14, drag(x, y, x + 6), d, [ask1, wait1])
+assert saved[-1]["display"]["table_widths"]["you"] == {"action": 14}, saved
+# Every frame --tui paints fits the pane, with its last column free: here the button bar and the details
+# panel are wider than a 40-column pane.
+frames, _ = run_tui(40, 20, ["d"], fresh(), [ask1, wait1])
+assert any("drag to resize" in line for line in frames[-1])   # the details panel is open
+assert max(len(strip_ansi(line)) for frame in frames for line in frame) <= 39
+print("ok")
