@@ -360,6 +360,12 @@ for pane in PANES:
     assert spec[-1][1] + spec[-1][2] < pane - 2, (pane, spec)     # the pane's last column stays free
     assert min(w for n, _, w in spec if n != "new") >= 4, (pane, spec)   # still room for "#12…"
 assert {n: w for n, _, w in layout(cols6, {}, 38)}["action"] == 8   # the column that fills keeps its minimum
+# The widest columns give way first: at 60 the title and the agent shrink, the PR and age columns keep their width.
+at60 = {n: w for n, _, w in layout(cols6, {}, 58)}
+assert (at60["title"], at60["agent"], at60["pr"], at60["age"]) == (16, 18, 5, 4), at60
+# No column is shrunk below 4, however narrow the pane: the table is then wider than the pane and its lines are cut.
+at20 = {n: w for n, _, w in layout(cols6, {}, 18)}
+assert at20 == {"new": 1, "pr": 4, "title": 4, "action": 8, "agent": 4, "age": 4}, at20
 wide = {"title": 66, "action": 84}
 as_saved = {n: w for n, _, w in layout(cols6, wide, 400)}
 assert as_saved["title"] == 66 and as_saved["action"] == 84 and as_saved["agent"] == 32, as_saved
@@ -456,7 +462,7 @@ d = fresh()
 x, y, shown = edge_of("title", "you", 60, d)
 assert shown == 16
 frames, saved = run_tui(60, 14, drag(x, y, x + 1), d, [ask1, wait1])
-assert kept(saved) == 34, saved
+assert saved[-1]["display"]["table_widths"]["you"] == {}, saved   # nor is the 34 written down for this table only
 assert widths_for(d, "you").get("title", 34) == 34 and title_cell(frames[-1]) == "TITLE".ljust(16)
 frames, saved = run_tui(60, 14, drag(x, y, x + 18), d, [ask1, wait1])   # nor does a long drag to the right
 assert kept(saved) == 34 and title_cell(frames[-1]) == "TITLE".ljust(16)
