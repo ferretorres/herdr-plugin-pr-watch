@@ -927,16 +927,17 @@ def strip_ansi(text):
 
 
 def cut_visible(line, n):
-    """The line cut to n visible characters. Colour and link codes take no room on screen, so they do not count,
-    and the ones after the cut are kept: a colour or a link opened before it is still closed."""
-    if len(line) <= n:
+    """The line cut to n visible characters, the last one a … to say so. Colour and link codes take no room on
+    screen, so they do not count, and the ones after the cut are kept: a colour or a link opened before it is
+    still closed."""
+    if len(line) <= n or len(strip_ansi(line)) <= n:
         return line
-    out, room = [], n
+    out, room = [], n - 1
     for code, char in VISIBLE.findall(line):
         if code:
             out.append(code)
-        elif room > 0:
-            out.append(char)
+        elif room >= 0:
+            out.append(char if room else "…")
             room -= 1
     return "".join(out)
 

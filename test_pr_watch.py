@@ -367,8 +367,9 @@ assert layout(cols6, wide, 38)[-1][1] < 38 and wide == {"title": 66, "action": 8
 from pr_watch import cut_visible, paint
 line = "\x1b[1m" + "x" * 50 + "\x1b[0m \x1b]8;;https://a\x1b\\link\x1b]8;;\x1b\\"
 cut = cut_visible(line, 20)
-assert strip_ansi(cut) == "x" * 20 and cut.endswith("\x1b[0m\x1b]8;;https://a\x1b\\\x1b]8;;\x1b\\"), cut
-assert cut_visible("short", 20) == "short" and cut_visible("x" * 50, 20) == "x" * 20
+assert strip_ansi(cut) == "x" * 19 + "…" and cut.endswith("…\x1b[0m\x1b]8;;https://a\x1b\\\x1b]8;;\x1b\\"), cut
+assert cut_visible("short", 20) == "short" and cut_visible("x" * 50, 20) == "x" * 19 + "…"   # … says it was cut
+assert cut_visible("\x1b[1m" + "x" * 20 + "\x1b[0m", 20) == "\x1b[1m" + "x" * 20 + "\x1b[0m"   # it fits: as it is
 # More columns than a 40-column pane can hold: the text report and the full-screen frame are still cut to fit.
 d = display_settings(argparse.Namespace(**{**no_flags, "columns": "new,repo,pr,title,who,action,agent,age"}), {})
 assert max(len(strip_ansi(line)) for line in render([ask1, wait1], ME, {}, True, 40, d).splitlines()) <= 40
@@ -478,4 +479,13 @@ assert saved[-1]["display"]["table_widths"]["you"] == {"action": 14}, saved
 frames, _ = run_tui(40, 20, ["d"], fresh(), [ask1, wait1])
 assert any("drag to resize" in line for line in frames[-1])   # the details panel is open
 assert max(len(strip_ansi(line)) for frame in frames for line in frame) <= 39
+print("ok")
+
+# A quote longer than the pane ends in … on screen too: --tui cuts one column earlier than the quote was fitted to.
+long1 = analyse(pr(commits=[(ME, "2026-01-01T00:00:00Z")],
+                   reviews=[(BOB, "COMMENTED", "2026-01-02T00:00:00Z", "could you rename " + "the helper and " * 8 + "the test?")]), ME, False)
+long1.number, long1.repo, long1.title = 9, "o/r", "a long question"
+frames, _ = run_tui(100, 10, [], fresh(), [long1])
+quoted = next(strip_ansi(line) for line in frames[-1] if "“" in line)
+assert len(quoted) == 99 and quoted.endswith("…"), quoted
 print("ok")
