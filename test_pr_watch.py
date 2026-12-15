@@ -588,6 +588,7 @@ from pr_watch import wrap_shown
 squeezed = lambda text: "".join(text.split())
 assert wrap_shown("ab cd ef", 5) == ["ab cd", "ef"] and wrap_shown("", 5, "  ") == ["  "]
 assert wrap_shown("修复价格 ab", 9, "  ") == ["  修复价", "  格 ab"]
+assert squeezed("".join(wrap_shown("修复 ab", 0, "  "))) == "修复ab"   # a pane with no room at all still shows it
 for text in (wide1.title, "🚀 ship 修复价格按行四舍五入 the rounding fix ✅✅ today"):
     for room in range(4, 70):
         lines = wrap_shown(text, room, "  ")
