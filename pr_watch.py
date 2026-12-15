@@ -998,16 +998,28 @@ KEYS = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[0-9;?]*[A-Za-z~]|\x1bO[A-Za-z]
 UNFINISHED = re.compile(r"\x1b(\[[0-9;<?]*|O)?$")  # the start of a sequence cut by the end of a read
 
 
+def wrap_shown(text, width, indent=""):
+    """textwrap.wrap by the columns a line takes on screen, where a wide character (CJK, most emoji) takes two."""
+    # textwrap counts characters, so each wide one gets a filler after it to count as two. A long word can be
+    # broken between the two, which leaves that line one column wider than counted: one column is kept for it.
+    doubled = "".join(c + "\0" * (shown_width(c) - 1) for c in text)
+    lines = textwrap.wrap(doubled, width - 1 if doubled != text else width, initial_indent=indent, subsequent_indent=indent)
+    return [line.replace("\0", "") for line in lines] or [indent]
+
+
 def detail_lines(row, width):
     _, pr, _, text, ask = row
-    wrap = lambda s, indent="  ": textwrap.wrap(s, width - 2, initial_indent=indent, subsequent_indent=indent) or [indent]
+    wrap = lambda s, indent="  ": wrap_shown(s, width - 2, indent)
     grip = " ═══ drag to resize · +/- · wheel scrolls here ═══ "
     out = [("─" * 3 + grip).ljust(width - 1, "─")] + wrap(f"#{pr.number} {pr.title}", "") + wrap(text)
     if ask:
         out += wrap(f"{pr.names.get(ask.who, ask.who)}, {local_time(ask.when)}:") + wrap(ask.text, "    ")
     for a in pr.agents:
         out += wrap(f"agent: {a['where']} — {a['agent']}, {a['status']} (pane {a['pane']}, matched by {a['match']})")
-    return out + wrap(f"{pr.url}    (enter: open · g: go to agent · s: snooze · esc: close)")
+    link, keys = f"  {pr.url}", "(enter: open · g: go to agent · s: snooze · esc: close)"
+    # The link is never wrapped: a part of a URL can't be opened or copied. It shares a line with the keys
+    # where both fit, and has its own line where they don't.
+    return out + ([f"{link}    {keys}"] if shown_width(link) + 4 + len(keys) <= width - 2 else [link] + wrap(keys))
 
 
 def plain_report(prs, me, rebases, only=None):
