@@ -393,7 +393,8 @@ import pty, sys
 
 def run_tui(cols, rows, keys, d, prs):
     """Runs tui() in a cols x rows terminal and types `keys`, one after each frame that shows the tables.
-    Returns the frames it painted (each a list of lines) and every config it saved."""
+    Returns the frames it painted (each a list of lines) and every config it saved. Nothing reaches the
+    real config or the clipboard."""
     master, slave = pty.openpty()
     frames, saved, todo = [], [], list(keys) + ["q"]
 
@@ -408,15 +409,16 @@ def run_tui(cols, rows, keys, d, prs):
         def flush(self):
             pass
 
-    real = sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config
+    real = sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config, pr_watch.copy_to_clipboard
     sys.stdin, sys.stdout = types.SimpleNamespace(fileno=lambda: slave), Screen()
     pr_watch.fetch_all = lambda repos, args: (prs, ME, 0, {}, [])
     pr_watch.save_config = lambda cfg: saved.append(copy.deepcopy(cfg))
+    pr_watch.copy_to_clipboard = lambda text: True
     os.environ.update(COLUMNS=str(cols), LINES=str(rows))
     try:
         pr_watch.tui(types.SimpleNamespace(watch=300, no_colour=False, no_notify=True), d, ["o/r"], {})
     finally:
-        sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config = real
+        sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config, pr_watch.copy_to_clipboard = real
         del os.environ["COLUMNS"], os.environ["LINES"]
         os.close(master), os.close(slave)
     return frames, saved
@@ -544,4 +546,31 @@ piped = [line.split("│") for line in printed(io.StringIO()) if "│TITLE" in l
 assert [len(cell) for cell in piped[1][2:4]] == [80, 100], piped   # NOT YOU: the title and the action as asked
 assert [len(cell) for cell in piped[0][2:4]] == [80, 100], piped   # YOU: its action fills up to the same width
 assert max(map(len, printed(Terminal()))) <= 120
+print("ok")
+
+# A wide character (CJK, most emoji) takes two columns on screen, so it counts as two: the columns stay under
+# their headers, a cut never splits one, and no line is wider than the pane.
+from pr_watch import fit, shown_width
+assert shown_width("修复 a🚀") == 8 and shown_width("plain · “text”…") == 15
+assert fit("ab", 4) == "ab  " and fit("abcdef", 4) == "abc…" and fit("修复价格", 8) == "修复价格"
+assert fit("修复价格", 7) == "修复价…" and fit("修复价格", 6) == "修复… " and fit("修复", 6) == "修复  "
+assert cut_visible("\x1b[1m🚀🚀🚀🚀\x1b[0m", 5) == "\x1b[1m🚀🚀…\x1b[0m"
+wide1, wide2 = copy.copy(ask1), copy.copy(wait1)
+wide1.title = "修复价格按行四舍五入而不是按订单并保持总计同步的问题"
+wide2.title = "🚀🚀🚀🚀🚀🚀🚀🚀 ship the rounding fix"
+for pane in PANES:
+    lines = render([wide1, wide2], ME, {}, False, pane, fresh()).splitlines()
+    assert max(map(shown_width, lines)) <= pane, (pane, lines)
+    at = next(line for line in lines if "│ACTION" in line).index("ACTION")
+    for number, action in (("#652", "reply"), ("#7", "waiting")):
+        row = next(line for line in lines if number in line)
+        assert shown_width(row[:row.index(action)]) == at, (pane, row)
+frames, _ = run_tui(60, 14, ["d"], fresh(), [wide1, wide2])
+assert max(shown_width(strip_ansi(line)) for frame in frames for line in frame) <= 59
+# Lines selected by a drag are shown in reverse, padded to the pane: by columns too, so nothing of them is cut.
+y = 2 + next(i for i, m in enumerate(build([wide1, wide2], ME, {}, True, 60, fresh())[1]) if m and m[0] == "row")
+frames, _ = run_tui(60, 14, drag(5, y, 5)[:1] + [f"\x1b[<32;5;{y + 1}M", f"\x1b[<0;5;{y + 1}m"], fresh(), [wide1, wide2])
+marked = [strip_ansi(line) for line in frames[-2] if line.startswith("\x1b[7m")]
+assert len(marked) == 2 and "#652" in marked[0] and [shown_width(line) for line in marked] == [59, 59], marked
+assert marked[0].endswith(" 347d") and marked[1].rstrip().endswith("two?”"), marked
 print("ok")

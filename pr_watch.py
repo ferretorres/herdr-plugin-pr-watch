@@ -19,7 +19,8 @@ Usage:
   pr_watch.py --json          the analysed items as JSON
 Needs the GitHub CLI (`gh`) logged in. Read-only: it never writes to GitHub.
 """
-import argparse, json, os, re, select, shutil, subprocess, sys, termios, textwrap, threading, time, tty, webbrowser
+import argparse, json, os, re, select, shutil, subprocess, sys, termios, textwrap, threading, time, tty
+import unicodedata, webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -678,7 +679,6 @@ def build(prs, me, rebases, colour, width, d=DISPLAY, selected=None, need_count=
     pal = {k: sgr(v) for k, v in d["colours"].items()}
     c = (lambda key, s: f"{pal.get(key, '')}{s}\033[0m" if pal.get(key) else s) if colour else (lambda key, s: s)
     link = (lambda url, text: f"\033]8;;{url}\033\\{text}\033]8;;\033\\") if colour else (lambda url, text: text)
-    fit = lambda s, n: s.ljust(n) if len(s) <= n else s[:n - 1] + "…"
     repos = sorted({p.repo for p in prs})
     by_repo = d["group"] == "repo" or (d["group"] == "auto" and len(repos) > 1)
     show_repo = len(repos) > 1 and not by_repo and "repo" not in d["columns"]
@@ -938,20 +938,31 @@ def strip_ansi(text):
     return ANSI.sub("", text)
 
 
+def shown_width(text):
+    """The columns a text takes on screen: a wide character (CJK, most emoji) takes two."""
+    return len(text) if text.isascii() else len(text) + sum(unicodedata.east_asian_width(c) in "WF" for c in text)
+
+
 def cut_visible(line, n):
-    """The line cut to n visible characters, the last one a … to say so. Colour and link codes take no room on
+    """The line cut to n columns on screen, the last one a … to say so. Colour and link codes take no room on
     screen, so they do not count, and the ones after the cut are kept: a colour or a link opened before it is
     still closed."""
-    if len(line) <= n or len(strip_ansi(line)) <= n:
+    if shown_width(strip_ansi(line)) <= n:
         return line
     out, room = [], n - 1
     for code, char in VISIBLE.findall(line):
         if code:
             out.append(code)
         elif room >= 0:
-            out.append(char if room else "…")
-            room -= 1
+            room -= shown_width(char)
+            out.append(char if room >= 0 else "…")
     return "".join(out)
+
+
+def fit(text, n):
+    """The text in exactly n columns on screen: padded with spaces, or cut with a … at its end."""
+    text = cut_visible(text, n)
+    return text + " " * (n - shown_width(text))
 
 
 def paint(frame, cols):
@@ -1151,7 +1162,7 @@ def tui(args, d, repos, cfg):
             if lsel and lsel[0] != lsel[1]:
                 for yy in range(min(lsel[:2]), max(lsel[:2]) + 1):
                     if 0 < yy < len(frame) - 1:
-                        frame[yy] = "\033[7m" + strip_ansi(frame[yy]).ljust(cols - 1) + "\033[0m"
+                        frame[yy] = "\033[7m" + fit(strip_ansi(frame[yy]), cols - 1) + "\033[0m"
             out.write(paint(frame, cols))
             out.flush()
 
