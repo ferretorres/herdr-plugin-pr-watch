@@ -1003,7 +1003,8 @@ def wrap_shown(text, width, indent=""):
     # textwrap counts characters, so each wide one gets a filler after it to count as two. A long word can be
     # broken between the two, which leaves that line one column wider than counted: one column is kept for it.
     doubled = "".join(c + "\0" * (shown_width(c) - 1) for c in text)
-    lines = textwrap.wrap(doubled, width - 1 if doubled != text else width, initial_indent=indent, subsequent_indent=indent)
+    room = max(1, width - 1 if doubled != text else width)  # textwrap takes no width under 1
+    lines = textwrap.wrap(doubled, room, initial_indent=indent, subsequent_indent=indent)
     return [line.replace("\0", "") for line in lines] or [indent]
 
 
