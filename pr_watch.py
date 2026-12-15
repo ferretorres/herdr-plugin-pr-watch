@@ -979,12 +979,12 @@ def detail_lines(row, width):
     _, pr, _, text, ask = row
     wrap = lambda s, indent="  ": textwrap.wrap(s, width - 2, initial_indent=indent, subsequent_indent=indent) or [indent]
     grip = " ═══ drag to resize · +/- · wheel scrolls here ═══ "
-    out = [("─" * 3 + grip).ljust(width - 1, "─"), f"#{pr.number} {pr.title}"] + wrap(text)
+    out = [("─" * 3 + grip).ljust(width - 1, "─")] + wrap(f"#{pr.number} {pr.title}", "") + wrap(text)
     if ask:
         out += wrap(f"{pr.names.get(ask.who, ask.who)}, {local_time(ask.when)}:") + wrap(ask.text, "    ")
     for a in pr.agents:
-        out.append(f"  agent: {a['where']} — {a['agent']}, {a['status']} (pane {a['pane']}, matched by {a['match']})")
-    return out + [f"  {pr.url}    (enter: open · g: go to agent · s: snooze · esc: close)"]
+        out += wrap(f"agent: {a['where']} — {a['agent']}, {a['status']} (pane {a['pane']}, matched by {a['match']})")
+    return out + wrap(f"{pr.url}    (enter: open · g: go to agent · s: snooze · esc: close)")
 
 
 def plain_report(prs, me, rebases, only=None):
