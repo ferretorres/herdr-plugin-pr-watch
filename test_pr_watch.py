@@ -438,9 +438,12 @@ def drag(x, y, to):
     return [f"\x1b[<0;{x};{y}M", f"\x1b[<32;{to};{y}M", f"\x1b[<0;{to};{y}m"]   # press, move, release
 
 
+def header_cells(frame):
+    return next(strip_ansi(line) for line in frame if "TITLE" in line).split("│")   # the YOU table comes first
+
+
 def title_cell(frame):
-    header = next(strip_ansi(line) for line in frame if "TITLE" in line)   # the YOU table comes first
-    return header.split("│")[2]
+    return header_cells(frame)[2]
 
 
 def fresh():
@@ -491,12 +494,29 @@ x, y, shown = edge_of("title", "you", 60, d)
 assert shown == 16
 frames, saved = run_tui(60, 14, drag(x, y, x - 3)[:2] + drag(x, y, x + 2)[1:], d, [ask1, wait1])
 assert saved[-1]["display"]["table_widths"] == {"you": {"title": 30}}, saved
+# The header gives an edge three cells to press: the bar and the one on each side of it. Out and back to the
+# cell of the press saves no width from any of them, and a table with a width of its own keeps that one.
+for flags, before in ({}, {}), ({"width": ["you.title=30"]}, {"title": 30}):
+    for off in (-1, 1):
+        d = display_settings(argparse.Namespace(**{**no_flags, **flags}), {})
+        x, y, shown = edge_of("title", "you", 100, d)
+        frames, saved = run_tui(100, 14, drag(x + off, y, x - 3)[:2] + drag(x, y, x + off)[1:], d, [ask1, wait1])
+        assert saved[-1]["display"]["table_widths"] == {"you": before}, (flags, off, saved)
+        assert title_cell(frames[-3]) == "TITLE".ljust(shown - 3) and title_cell(frames[-1]) == "TITLE".ljust(shown)
 # The column that fills has no saved width to keep: dragging its edge gives it one, as in a wide pane.
 d = fresh()
 x, y, shown = edge_of("action", "you", 60, d)
 assert shown == 8
 frames, saved = run_tui(60, 14, drag(x, y, x + 6), d, [ask1, wait1])
 assert saved[-1]["display"]["table_widths"]["you"] == {"action": 14}, saved
+# Out and back on that edge: the column still fills, in this pane and in a wider one. A width from the drag
+# would be the one this pane happened to give it.
+for pane in (60, 140):
+    d = fresh()
+    x, y, shown = edge_of("action", "you", pane, d)
+    frames, saved = run_tui(pane, 14, drag(x, y, x - 3)[:2] + drag(x, y, x)[1:], d, [ask1, wait1])
+    assert saved[-1]["display"]["table_widths"] == {"you": {}}, (pane, saved)
+    assert [len(header_cells(frame)[3]) for frame in (frames[-3], frames[-1])] == [shown - 3, shown], pane
 # No column can be dragged wider than the pane can show: the width saved is the one on screen, for a column
 # shown at its saved width and for the one that fills too. A wider pane must not find a width nobody saw.
 for pane in (60, 120):
@@ -504,7 +524,7 @@ for pane in (60, 120):
         d = fresh()
         x, y, _ = edge_of(col, "you", pane, d)
         frames, saved = run_tui(pane, 14, drag(x, y, x + 30), d, [ask1, wait1])
-        header = next(strip_ansi(line) for line in frames[-1] if "TITLE" in line).split("│")
+        header = header_cells(frames[-1])
         assert saved[-1]["display"]["table_widths"]["you"] == {col: len(header[cell])}, (pane, saved, header)
 # Every frame --tui paints fits the pane, with its last column free: here the button bar and the details
 # panel are wider than a 40-column pane.
