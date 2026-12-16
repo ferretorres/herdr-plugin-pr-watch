@@ -23,21 +23,19 @@ class GitHubError(RuntimeError):
     pass
 
 
-def _read(path, scope):
+def _read(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("scope") == scope:
-            return data
+        return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
-        pass
-    return {}
+        return {}
 
 
-def _write(path, scope, **data):
+def _write(path, **data):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(dict(data, scope=scope), f)
+            json.dump(data, f)
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -121,14 +119,13 @@ def unsettled(pr, viewer):
 @dataclass
 class Cache:
     gh: Callable
-    scope: str
     folder: Path
     login: str
     interval: int
 
     def search(self, qualifier):
         path = self.folder / f"search-{qualifier}.json"
-        record = _read(path, self.scope)
+        record = _read(path)
         pages = record.get("pages", [])
         if not _fresh(record, self.interval):
             q = quote_plus(f"{qualifier}:@me state:open type:pr")
@@ -140,14 +137,14 @@ class Cache:
                 pages.append(page)
                 if not page["more"]:
                     break
-            _write(path, self.scope, checked=time.time(), pages=pages)
+            _write(path, checked=time.time(), pages=pages)
         return [hit for page in pages for hit in page["rows"]]
 
     @contextmanager
     def pulls(self, target):
         repo = target.name
         path = self.folder / (repo.lower().replace("/", "+") + ".json")
-        record = _read(path, self.scope)
+        record = _read(path)
         page = record.get("page", {})
         if target.watched and not _fresh(record, self.interval):
             url = f"repos/{repo}/pulls?state=open&per_page=100&sort=updated&direction=desc"
@@ -162,17 +159,17 @@ class Cache:
         for detail in record.get("details", []):
             pr = detail["pr"]
             n = pr["number"]
-            key = str(n)
-            if detail.get("version") != versions.get(key) or not _fresh(detail, MAX_DETAIL_AGE):
+            version = versions.get(str(n))
+            if detail["version"] != version or not _fresh(detail, MAX_DETAIL_AGE):
                 continue
             if n not in nodes:
-                if key in versions:
+                if version is not None:
                     kept[n] = detail
                 continue
-            # PRs outside the watched page have no REST version to validate.
-            by_number = not target.watched or key not in versions
             if not self.interval:
                 continue
+            # PRs outside the watched page have no REST version to validate.
+            by_number = not target.watched or version is None
             if not _fresh(detail, self.interval) and (
                 by_number or n in target.requested or unsettled(pr, self.login)
             ):
@@ -181,23 +178,13 @@ class Cache:
             nodes[n] = pr
         yield nodes
         # Checking the list (including a 304) must never renew a detail's age.
+        now = time.time()
         for n, pr in nodes.items():
             if pr is not None and n not in kept:
-                kept[n] = {"checked": time.time(), "version": versions.get(str(n)), "pr": pr}
+                kept[n] = {"checked": now, "version": versions.get(str(n)), "pr": pr}
         _write(
-            path,
-            self.scope,
-            checked=record.get("checked"),
-            page=page,
-            details=list(kept.values()),
+            path, checked=record.get("checked"), page=page, details=list(kept.values())
         )
-
-
-@contextmanager
-def _lock(folder):
-    with (folder / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
 
 
 @contextmanager
@@ -209,20 +196,17 @@ def locked_cache(gh, interval):
             "cannot identify the active gh credential; check gh auth status or use --no-cache"
         )
     host = os.environ.get("GH_HOST") or "github.com"
-    scope = hashlib.sha256(f"v2:{host}:{auth.stdout.strip()}".encode()).hexdigest()
+    scope = hashlib.sha256(f"{host}:{auth.stdout.strip()}".encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pr-watch"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Serialize only the login lookup across accounts, then lock the shared data folder.
-    with _lock(root):
-        path = root / f"{scope}.json"
-        user = _read(path, scope)
-        if _fresh(user, interval):
-            login = _login({"login": user["page"]["rows"]})
-        else:
-            page = _get(gh, "user", user.get("page", {}), _login)
-            login = page["rows"]
-            _write(path, scope, checked=time.time(), page=page)
-    folder = root / login
+    folder = root / scope
     folder.mkdir(mode=0o700, exist_ok=True)
-    with _lock(folder):
-        yield Cache(gh, scope, folder, login, interval)
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = folder / "user.json"
+        user = _read(path)
+        page = user.get("page", {})
+        if not _fresh(user, interval):
+            page = _get(gh, "user", page, _login)
+            _write(path, checked=time.time(), page=page)
+        yield Cache(gh, folder, page["rows"], interval)
