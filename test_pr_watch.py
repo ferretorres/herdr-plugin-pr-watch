@@ -771,7 +771,7 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     first = cached_report(*watch)
     assert first["counts"] == {"you": 1, "notyou": 1} and sorted(api.batches[0]) == [1, 2]
     root = Path(folder) / "pr-watch"
-    repo_files = list((root / ME).glob("*.json"))
+    repo_files = list(root.glob("*/*+*.json"))
     assert len(repo_files) == 1 and repo_files[0].stat().st_mode & 0o077 == 0
     assert not any("private-token-" in f.read_text() for f in root.rglob("*.json"))
 
@@ -815,7 +815,7 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     assert len(cached_report(*watch)["prs"]) == 2 and sorted(api.batches[-1]) == [2, 3]
     api.login = BOB
     assert cached_report(*watch)["viewer"] == BOB and not cached_report(*watch)["prs"]
-    assert (root / BOB).is_dir()
+    assert len(list(root.glob("*/*+*.json"))) == 2
     api.login = ME
     api.calls.clear()
     assert cached_report(*watch)["viewer"] == ME and not api.calls
@@ -970,21 +970,25 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
 print("ok")
 
 
-# Different credentials for the same login must hold the same lock while writing the shared files.
+# Two credentials for one login must have independent folders and locks.
 with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder):
     api = CacheGitHub()
+    scopes = set()
     for token in ("first", "second"):
         def credential(*args, token=token):
             if args[:2] == ("auth", "token"):
                 return types.SimpleNamespace(returncode=0, stdout=token)
             return api(*args)
 
-        with locked_cache(credential, 300), (Path(folder) / "pr-watch" / ME / ".lock").open("a") as lock:
+        with locked_cache(credential, 300) as cache, (cache.folder / ".lock").open("a") as lock:
+            scopes.add(cache.folder)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                raise AssertionError("login folder not locked")
+                raise AssertionError("credential folder not locked")
             except BlockingIOError:
                 pass
+    assert len(scopes) == 2, "different credentials must not share a login folder"
+    assert set((Path(folder) / "pr-watch").iterdir()) == scopes
 print("ok")
 
 
@@ -1004,6 +1008,8 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
         panes = [pool.submit(poll) for _ in range(2)]
         assert all(len(pane.result().prs) == 2 for pane in panes)
     assert len(api.calls) == 4 and len(api.batches) == 1
+    files = (Path(folder) / "pr-watch").rglob("*.json")
+    assert all("scope" not in json.loads(path.read_text()) for path in files)
     api.heads[1] = "changed"
     with patch.object(pr_watch.time, "time", return_value=pr_watch.time.time() + 6):
         pr_watch.fetch_all(["owner/repo"], args)
