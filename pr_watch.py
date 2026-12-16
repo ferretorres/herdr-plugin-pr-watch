@@ -22,8 +22,11 @@ Needs the GitHub CLI (`gh`) logged in. Read-only: it never writes to GitHub.
 """
 import argparse, json, os, re, select, shutil, subprocess, sys, termios, textwrap, threading, time, tty
 import unicodedata, webbrowser
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from cache_store import REPO, GitHubError, locked_cache
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ID = "ferretorres.pr-watch"
@@ -142,10 +145,6 @@ def clean(node):
     return CONTROL.sub("", node) if isinstance(node, str) else node
 
 
-class GitHubError(RuntimeError):
-    pass
-
-
 READ_ERRORS = (GitHubError, subprocess.TimeoutExpired, OSError)
 
 
@@ -153,6 +152,7 @@ READ_ERRORS = (GitHubError, subprocess.TimeoutExpired, OSError)
 class PullRequestPage:
     viewer: str
     nodes: list
+    partial: bool = False
 
 
 def gh_graphql(owner, name, numbers=None):
@@ -841,9 +841,6 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
 
 
-REPO = re.compile(r"[\w-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
-
-
 def check_access(repos):
     if gh("auth", "status", timeout=20).returncode:
         sys.exit("gh is not logged in: run `gh auth login` first.")
@@ -938,14 +935,18 @@ def search_hits(output):
         raise GitHubError(f"invalid search response: {e}") from e
 
 
-def search_mine(targets, errors):
+def search_mine(targets, errors, cache=None):
     succeeded = False
     for flag in ("--author", "--review-requested"):
         try:
-            out = gh("search", "prs", flag, "@me", "--state", "open", "--limit", "1000", "--json", "repository,number")
-            if out.returncode:
-                raise GitHubError(one_line(clean(out.stderr), 300))
-            for repo, number in search_hits(out.stdout):
+            if cache is None:
+                out = gh("search", "prs", flag, "@me", "--state", "open", "--limit", "1000", "--json", "repository,number")
+                if out.returncode:
+                    raise GitHubError(one_line(clean(out.stderr), 300))
+                hits = search_hits(out.stdout)
+            else:
+                hits = cache.search(flag[2:])
+            for repo, number in hits:
                 target = targets.setdefault(repo.lower(), Repository(repo))
                 numbers = target.authored if flag == "--author" else target.requested
                 numbers.add(number)
@@ -956,12 +957,9 @@ def search_mine(targets, errors):
         raise GitHubError("; ".join(errors))
 
 
-def run(target, args, errors):
+def uncached_prs(target, matches, errors):
     repo = target.name
-    if repo.count("/") != 1:
-        raise GitHubError("expected owner/name")
     owner, name = repo.split("/")
-    matches = target.authored | target.requested
     if target.watched:
         page = gh_graphql(owner, name)
         # A search hit can be older than the 50 most recently updated PRs.
@@ -970,12 +968,53 @@ def run(target, args, errors):
         numbers = sorted(matches)
         page = gh_graphql(owner, name, numbers[:50])
         missing = numbers[50:]
-    me, nodes = page.viewer, page.nodes
     for start in range(0, len(missing), 50):
         try:
-            nodes.extend(gh_graphql(owner, name, missing[start:start + 50]).nodes)
+            page.nodes.extend(gh_graphql(owner, name, missing[start:start + 50]).nodes)
         except READ_ERRORS as e:
             errors.append(f"{repo} (additional PRs): {e}")
+    page.partial = bool(missing)
+    return page
+
+
+def cached_prs(target, matches, errors, cache):
+    repo = target.name
+    owner, name = repo.split("/")
+    with cache.pulls(repo) as pulls:
+        # The REST list is in creation order. Keep the same updated-first window as OPEN_PRS.
+        latest = []
+        if target.watched:
+            latest = sorted(pulls.versions, key=lambda n: pulls.versions[n][0], reverse=True)[:50]
+        extra = sorted(matches.intersection(pulls.versions).difference(latest))
+        selected = latest + extra
+        changed = [n for n in selected if n not in pulls.nodes]
+        partial = bool(extra)
+        for start in range(0, len(changed), 50):
+            try:
+                page = gh_graphql(owner, name, changed[start:start + 50])
+            except READ_ERRORS as e:
+                if not any(n in pulls.nodes for n in selected):
+                    raise
+                errors.append(f"{repo} (additional PRs): {e}")
+                partial = True
+                continue
+            if page.viewer != cache.login:
+                raise GitHubError("gh account changed during refresh")
+            pulls.nodes.update({pr["number"]: pr for pr in page.nodes})
+        nodes = [pulls.nodes[n] for n in selected if n in pulls.nodes]
+        return PullRequestPage(cache.login, nodes, partial=partial)
+
+
+def run(target, args, errors, cache=None):
+    repo = target.name
+    if not REPO.fullmatch(repo):
+        raise GitHubError("expected owner/name")
+    matches = target.authored | target.requested
+    if cache is None:
+        page = uncached_prs(target, matches, errors)
+    else:
+        page = cached_prs(target, matches, errors, cache)
+    me, nodes = page.viewer, page.nodes
     prs = []
     for pr in nodes:
         number = pr["number"]
@@ -998,7 +1037,7 @@ def run(target, args, errors):
             if p.number in (args.unsnooze or []):
                 snoozes.pop(p.number, None)
     keep = apply_snoozes(prs, snoozes)
-    if not target.watched or missing:  # Never clear a snooze just because a partial view omitted the PR.
+    if not target.watched or page.partial:  # Never clear a snooze just because a partial view omitted the PR.
         unseen = snoozes.keys() - {p.number for p in prs}
         keep.update({n: snoozes[n] for n in unseen})
     save_snoozes(repo, keep)
@@ -1017,7 +1056,7 @@ class Refresh:
     repos: list[str] = field(default_factory=list)
 
 
-def fetch_all(repos, args, *, initial=False):
+def fetch_all(repos, args, *, initial=False, force=False):
     """Read every repository. One that can't be read (renamed, no access) is reported in `errors` and the
     others still show; only when none can be read is it an error."""
     result = Refresh()
@@ -1026,19 +1065,26 @@ def fetch_all(repos, args, *, initial=False):
     targets = {}
     for repo in repos:
         targets.setdefault(repo.lower(), Repository(repo, watched=True))
-    if args.mine:
-        search_mine(targets, result.errors)
-    for target in targets.values():
-        try:
-            p, who, f, r = run(target, args, result.errors)
-        except READ_ERRORS as e:
-            result.errors.append(f"{target.name}: {e}")
-            continue
-        result.repos.append(target.name)
-        result.me = who or result.me
-        result.prs.extend(p)
-        result.fresh += f
-        result.rebases.update(r)
+    session = nullcontext()
+    if not args.no_cache and (targets or args.mine):
+        session = locked_cache(gh, 0 if force else (args.watch or 300))
+    try:
+        with session as cache:
+            if args.mine:
+                search_mine(targets, result.errors, cache)
+            for target in targets.values():
+                try:
+                    p, who, f, r = run(target, args, result.errors, cache)
+                except READ_ERRORS as e:
+                    result.errors.append(f"{target.name}: {e}")
+                    continue
+                result.repos.append(target.name)
+                result.me = who or result.me
+                result.prs.extend(p)
+                result.fresh += f
+                result.rebases.update(r)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise GitHubError(f"cache unavailable: {e} (try --no-cache)") from e
     if targets and not result.repos:
         raise GitHubError("; ".join(result.errors))
     if initial:
@@ -1233,9 +1279,10 @@ def tui(args, d, repos, cfg):
     wake = threading.Event()
 
     def refresh():
+        force = False
         while True:
             try:
-                data = fetch_all(repos, args, initial=state["data"] is None)
+                data = fetch_all(repos, args, initial=state["data"] is None, force=force)
                 state["data"] = data
                 failed = data.errors
                 state["error"] = f"⚠ not shown: {'; '.join(failed)}" if failed else ""
@@ -1245,7 +1292,7 @@ def tui(args, d, repos, cfg):
                         notify(data.prs, data.rebases, data.me)
             except READ_ERRORS as e:
                 state["error"] = f"⚠ GitHub read failed, showing the last data: {e}"  # keep the last data, say so
-            wake.wait(args.watch or 300)
+            force = wake.wait(args.watch or 300)
             wake.clear()
 
     threading.Thread(target=refresh, daemon=True).start()
@@ -1467,6 +1514,7 @@ def main():
     v.add_argument("--reset-display", action="store_true", help="forget saved display settings")
     r = ap.add_argument_group("run")
     r.add_argument("--watch", type=int, metavar="SECONDS", help="repeat every SECONDS")
+    r.add_argument("--no-cache", action="store_true", help="bypass the shared cache and read GitHub directly")
     r.add_argument("--tui", action="store_true",
                    help="full-screen: drag │ to resize columns, click for details, enter opens the PR")
     r.add_argument("--bots", action="store_true", help="count comments from bots")
