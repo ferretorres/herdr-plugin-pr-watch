@@ -883,11 +883,15 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     assert sorted(api.batches[0]) == [1, 80, 90, 101]
     assert not any(path.startswith("repos/") for path, _ in api.calls)
     api.calls.clear()
+    # A push between a by-number read and the first list must invalidate the old detail.
+    api.heads[1] = "pushed"
+    api.nodes[1]["mergeable"] = "CONFLICTING"
     both = cached_report(*watch, "--mine")
     assert [p["number"] for p in both["prs"]] == [1, 80, 90, 101, 102]
     assert len(api.calls) == 1 and "sort=updated" in api.calls[0][0] and "direction=desc" in api.calls[0][0]
-    assert len(api.batches[-1]) == 49 and 102 in api.batches[-1]
-    assert cached_report("--mine")["prs"] == mine["prs"] and len(api.batches) == 2
+    assert both["prs"][0]["mergeable"] == "CONFLICTING", "first watched list must replace pre-push details"
+    assert sorted(api.batches[1] + api.batches[2]) == [*range(1, 50), 80, 90, 102]
+    assert cached_report("--mine")["prs"] == both["prs"][:-1] and len(api.batches) == 3
     api.calls.clear()
     now.return_value += 300
     api.requested = []
