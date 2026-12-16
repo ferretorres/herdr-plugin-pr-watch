@@ -146,17 +146,31 @@ class GitHubError(RuntimeError):
     pass
 
 
-READ_ERRORS = (GitHubError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError)
+READ_ERRORS = (GitHubError, subprocess.TimeoutExpired, OSError)
 
 
-def gh_graphql(owner, name, fields=OPEN_PRS):
+@dataclass
+class PullRequestPage:
+    viewer: str
+    nodes: list
+
+
+def gh_graphql(owner, name, numbers=None):
+    fields = OPEN_PRS if numbers is None else " ".join(
+        f"pr{n}: pullRequest(number: {n}) {{ ...Details }}" for n in numbers)
     out = gh("api", "graphql", "-f", f"query={QUERY % fields}", "-f", f"owner={owner}", "-f", f"name={name}")
     if out.returncode:
         raise GitHubError(f"gh api graphql failed: {out.stderr.strip()[:300]}")
-    data = json.loads(out.stdout).get("data") or {}
-    if not data.get("repository"):
-        raise GitHubError(f"can't read {owner}/{name}: check the name and your access")
-    return clean(data)
+    try:
+        data = json.loads(out.stdout)["data"]
+        repo = data["repository"]
+        if not repo:
+            raise GitHubError(f"can't read {owner}/{name}: check the name and your access")
+        nodes = (repo["pullRequests"]["nodes"] if numbers is None else
+                 [pr for pr in repo.values() if pr and pr["state"] == "OPEN"])
+        return PullRequestPage(clean(data["viewer"]["login"]), clean(nodes))
+    except (KeyError, TypeError, ValueError) as e:
+        raise GitHubError(f"invalid GraphQL response: {e}") from e
 
 
 def login(node):
@@ -869,8 +883,6 @@ def file_repos(path, errors):
                     repos.append(repo)
                 else:
                     errors.append(f"{path}:{number}: expected owner/name")
-    except FileNotFoundError:
-        pass
     except OSError as e:
         errors.append(str(e))
     return repos
@@ -915,6 +927,17 @@ class Repository:
     requested: set[int] = field(default_factory=set)
 
 
+def search_hits(output):
+    try:
+        for hit in json.loads(output):
+            repo = hit["repository"]["nameWithOwner"]
+            if not REPO.fullmatch(repo):
+                raise GitHubError("expected owner/name in search results")
+            yield repo, int(hit["number"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise GitHubError(f"invalid search response: {e}") from e
+
+
 def search_mine(targets, errors):
     succeeded = False
     for flag in ("--author", "--review-requested"):
@@ -922,11 +945,7 @@ def search_mine(targets, errors):
             out = gh("search", "prs", flag, "@me", "--state", "open", "--limit", "1000", "--json", "repository,number")
             if out.returncode:
                 raise GitHubError(one_line(clean(out.stderr), 300))
-            for hit in json.loads(out.stdout):
-                repo = hit["repository"]["nameWithOwner"]
-                number = int(hit["number"])
-                if not REPO.fullmatch(repo):
-                    raise GitHubError("expected owner/name in search results")
+            for repo, number in search_hits(out.stdout):
                 target = targets.setdefault(repo.lower(), Repository(repo))
                 numbers = target.authored if flag == "--author" else target.requested
                 numbers.add(number)
@@ -939,21 +958,25 @@ def search_mine(targets, errors):
 
 def run(target, args, errors):
     repo = target.name
+    if repo.count("/") != 1:
+        raise GitHubError("expected owner/name")
     owner, name = repo.split("/")
-    data = gh_graphql(owner, name)
-    me = data["viewer"]["login"]
-    prs = []
-    nodes = data["repository"]["pullRequests"]["nodes"]
     matches = target.authored | target.requested
-    # A search hit can be older than the 50 most recently updated PRs. Fetch only the missing numbers.
-    missing = sorted(matches.difference(pr["number"] for pr in nodes))
+    if target.watched:
+        page = gh_graphql(owner, name)
+        # A search hit can be older than the 50 most recently updated PRs.
+        missing = sorted(matches.difference(pr["number"] for pr in page.nodes))
+    else:
+        numbers = sorted(matches)
+        page = gh_graphql(owner, name, numbers[:50])
+        missing = numbers[50:]
+    me, nodes = page.viewer, page.nodes
     for start in range(0, len(missing), 50):
-        fields = " ".join(f"pr{n}: pullRequest(number: {n}) {{ ...Details }}" for n in missing[start:start + 50])
         try:
-            extra = gh_graphql(owner, name, fields)["repository"]
-            nodes.extend(pr for pr in extra.values() if pr and pr["state"] == "OPEN")
+            nodes.extend(gh_graphql(owner, name, missing[start:start + 50]).nodes)
         except READ_ERRORS as e:
             errors.append(f"{repo} (additional PRs): {e}")
+    prs = []
     for pr in nodes:
         number = pr["number"]
         if not target.watched and number not in matches:
@@ -965,13 +988,7 @@ def run(target, args, errors):
             p.repo = repo
             prs.append(p)
     seen = load_seen(repo)
-    first_run = not seen
-    fresh = mark_new(prs, seen, time.time(), args.new_hours)
-    if first_run:  # everything is "new" the first time: don't ring or notify for it
-        fresh = 0
-        for p in prs:
-            for i in p.items:
-                i.first = False
+    mark_new(prs, seen, time.time(), args.new_hours)
     save_seen(repo, seen)
     snoozes = load_snoozes(repo)
     if args.snooze or args.unsnooze:
@@ -1000,7 +1017,7 @@ class Refresh:
     repos: list[str] = field(default_factory=list)
 
 
-def fetch_all(repos, args):
+def fetch_all(repos, args, *, initial=False):
     """Read every repository. One that can't be read (renamed, no access) is reported in `errors` and the
     others still show; only when none can be read is it an error."""
     result = Refresh()
@@ -1024,6 +1041,11 @@ def fetch_all(repos, args):
         result.rebases.update(r)
     if targets and not result.repos:
         raise GitHubError("; ".join(result.errors))
+    if initial:
+        result.fresh = 0
+        for pr in result.prs:
+            for item in pr.items:
+                item.first = False
     if result.prs:
         agent_links(result.prs)
     return result
@@ -1213,7 +1235,7 @@ def tui(args, d, repos, cfg):
     def refresh():
         while True:
             try:
-                data = fetch_all(repos, args)
+                data = fetch_all(repos, args, initial=state["data"] is None)
                 state["data"] = data
                 failed = data.errors
                 state["error"] = f"⚠ not shown: {'; '.join(failed)}" if failed else ""
@@ -1464,9 +1486,11 @@ def main():
     repos = repos_to_watch(args, cfg)
     if args.tui:
         return tui(args, d, repos, cfg)
+    initial = True
     while True:
         try:
-            data = fetch_all(repos, args)
+            data = fetch_all(repos, args, initial=initial)
+            initial = False
         except GitHubError as e:
             if not args.watch:
                 sys.exit(str(e))
