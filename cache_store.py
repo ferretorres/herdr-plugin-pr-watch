@@ -14,6 +14,8 @@ from email.parser import Parser
 from pathlib import Path
 from urllib.parse import quote_plus
 
+MAX_DETAIL_AGE = 30 * 60
+ACTIVE_CHECKS = {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING", "REQUESTED"}
 REPO = re.compile(r"[\w-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
 
 
@@ -92,23 +94,11 @@ def _hits(data):
 def _versions(data):
     if not isinstance(data, list):
         raise GitHubError("expected a list of open PRs")
-    return [[int(pr["number"]), pr["updated_at"], pr["head"]["sha"]] for pr in data]
-
-
-def _index(pages):
-    return {n: (updated, sha) for page in pages for n, updated, sha in page["rows"]}
-
-
-def head_checks(pr):
-    if "statusCheckRollup" in pr:
-        return pr["statusCheckRollup"] or {}
-    # Earlier cache entries stored the rollup on each commit.
-    commits = pr["commits"]["nodes"]
-    return (commits[-1]["commit"].get("statusCheckRollup") or {}) if commits else {}
+    return {str(pr["number"]): [pr["updated_at"], pr["head"]["sha"]] for pr in data}
 
 
 def viewer_requested(pr, viewer):
-    return bool(pr.get("viewerLatestReviewRequest")) or any(
+    return bool(pr["viewerLatestReviewRequest"]) or any(
         (request["requestedReviewer"] or {}).get("login") == viewer
         for request in pr["reviewRequests"]["nodes"]
     )
@@ -117,11 +107,12 @@ def viewer_requested(pr, viewer):
 def unsettled(pr, viewer):
     if pr["mergeable"] == "UNKNOWN" or viewer_requested(pr, viewer):
         return True
-    checks = head_checks(pr)
-    active = {"PENDING", "QUEUED", "IN_PROGRESS"}
+    checks = pr.get("statusCheckRollup")
+    if not checks or not checks.get("state") or checks["state"] in ACTIVE_CHECKS:
+        return True
     # A failed rollup may still have a queued check or a pending commit status.
-    return checks.get("state") in active or any(
-        group["count"] and group["state"] in active
+    return any(
+        group["count"] and group["state"] in ACTIVE_CHECKS
         for groups in (checks.get("contexts") or {}).values()
         for group in groups or []
     )
@@ -135,17 +126,6 @@ class Cache:
     login: str
     interval: int
 
-    def pages(self, url, old, extract, limit=None):
-        pages = []
-        while True:
-            i = len(pages)
-            previous = old[i] if i < len(old) else {}
-            endpoint = f"{url}&page={i + 1}" if i else url
-            page = _get(self.gh, endpoint, previous, extract)
-            pages.append(page)
-            if not page["more"] or len(pages) == limit:
-                return pages
-
     def search(self, qualifier):
         path = self.folder / f"search-{qualifier}.json"
         record = _read(path, self.scope)
@@ -153,7 +133,13 @@ class Cache:
         if not _fresh(record, self.interval):
             q = quote_plus(f"{qualifier}:@me state:open type:pr")
             url = f"search/issues?advanced_search=true&per_page=100&q={q}"
-            pages = self.pages(url, pages, _hits, limit=10)
+            old, pages = pages, []
+            for i in range(10):
+                previous = old[i] if i < len(old) else {}
+                page = _get(self.gh, f"{url}&page={i + 1}", previous, _hits)
+                pages.append(page)
+                if not page["more"]:
+                    break
             _write(path, self.scope, checked=time.time(), pages=pages)
         return [hit for page in pages for hit in page["rows"]]
 
@@ -162,29 +148,54 @@ class Cache:
         repo = target.name
         path = self.folder / (repo.lower().replace("/", "+") + ".json")
         record = _read(path, self.scope)
-        old = record.get("pages", [])
-        refresh = not _fresh(record, self.interval)
-        url = f"repos/{repo}/pulls?state=open&per_page=100"
-        pages = self.pages(url, old, _versions) if refresh else old
-        checked = time.time() if refresh else record["checked"]
-        versions = _index(pages)
-        before = _index(old) if refresh else versions
-        # Keep the updated-first window of OPEN_PRS. None marks a detail we need to fetch.
-        nodes = dict.fromkeys(
-            sorted(versions, key=lambda n: versions[n][0], reverse=True)
-        )
-        details = record.get("details", [])
-        for pr in details:
+        page = record.get("page", {})
+        previous = page.get("rows", {})
+        if target.watched and not _fresh(record, self.interval):
+            url = f"repos/{repo}/pulls?state=open&per_page=100&sort=updated&direction=desc"
+            page = _get(self.gh, url, page, _versions)
+            record["checked"] = time.time()
+
+        versions = page.get("rows", {})
+        latest = list(map(int, versions))[:50] if target.watched else []
+        extra = sorted((target.authored | target.requested).difference(latest))
+        nodes = dict.fromkeys(latest + extra)
+        kept = {}
+        for detail in record.get("details", []):
+            pr = detail["pr"]
             n = pr["number"]
-            if n not in versions or versions[n] != before.get(n):
+            key = str(n)
+            if n not in nodes and key not in versions:
                 continue
-            if refresh and (n in target.requested or unsettled(pr, self.login)):
+            if key in previous and previous[key] != versions.get(key):
                 continue
-            nodes[n] = pr
+            # PRs outside the watched page have no REST version to validate.
+            by_number = key not in previous or (not target.watched and n in nodes)
+            limit = MAX_DETAIL_AGE
+            if by_number or n in target.requested or unsettled(pr, self.login):
+                limit = min(limit, self.interval)
+            if self.interval and _fresh(detail, limit):
+                kept[n] = detail
+                if n in nodes:
+                    nodes[n] = pr
         yield nodes
-        kept = [pr for pr in nodes.values() if pr is not None]
-        if refresh or len(kept) != len(details):
-            _write(path, self.scope, checked=checked, pages=pages, details=kept)
+        # Checking the list (including a 304) must never renew a detail's age.
+        for n, pr in nodes.items():
+            if pr is not None and n not in kept:
+                kept[n] = {"checked": time.time(), "pr": pr}
+        _write(
+            path,
+            self.scope,
+            checked=record.get("checked"),
+            page=page,
+            details=list(kept.values()),
+        )
+
+
+@contextmanager
+def _lock(folder):
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 @contextmanager
@@ -196,11 +207,11 @@ def locked_cache(gh, interval):
             "cannot identify the active gh credential; check gh auth status or use --no-cache"
         )
     host = os.environ.get("GH_HOST") or "github.com"
-    scope = hashlib.sha256(f"v1:{host}:{auth.stdout.strip()}".encode()).hexdigest()
+    scope = hashlib.sha256(f"v2:{host}:{auth.stdout.strip()}".encode()).hexdigest()
     root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pr-watch"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (root / f"{scope}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Serialize only the login lookup across accounts, then lock the shared data folder.
+    with _lock(root):
         path = root / f"{scope}.json"
         user = _read(path, scope)
         if _fresh(user, interval):
@@ -209,6 +220,7 @@ def locked_cache(gh, interval):
             page = _get(gh, "user", user.get("page", {}), _login)
             login = page["rows"]
             _write(path, scope, checked=time.time(), page=page)
-        folder = root / login
-        folder.mkdir(mode=0o700, exist_ok=True)
+    folder = root / login
+    folder.mkdir(mode=0o700, exist_ok=True)
+    with _lock(folder):
         yield Cache(gh, scope, folder, login, interval)

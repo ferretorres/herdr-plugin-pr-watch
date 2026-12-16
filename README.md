@@ -89,20 +89,24 @@ sources find it. Removing a repository from the file still leaves any matches fr
 
 ## Shared cache
 
-Panes and scripts using the same `gh` credential share GitHub reads. Every `--watch` interval
-(default 300 seconds), or when you press `r`, PR watch checks open PRs and searches using ETags
-when available. [Authenticated 304 responses use no primary rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
+Watches using the same `gh` credential share reads. Press `r` to fetch all visible PR details now.
+One-shot `--json` and `--exit-code` runs also fetch fresh details. With `--watch`, they follow
+the specified interval. Use `--no-cache` to bypass the cache entirely.
+
+Every refresh interval (default 300 seconds), PR watch checks one page of the 100 most recently
+updated open PRs per watched repository. It reads PRs found only by `--mine` by number.
+Lists and searches use ETags when available. [Authenticated 304 responses use no primary rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
 Search can omit ETags, so `--mine` can still use search quota on quiet refreshes.
 
-PR watch batches detail reads for new or changed PRs and rechecks any PR with a pending, queued
-or running head check, unknown mergeability, or a request for your review. Other PRs stay cached
-until their update time or head SHA changes. For a direct read, including a rerun of a previously
-finished check, use `--no-cache`.
+New PRs, changes to the update time or head SHA, and unsettled PRs trigger a batched detail read.
+A PR is unsettled when checks are missing or unfinished, mergeability is unknown, or your review
+is requested. Even settled details expire after 30 minutes, so a later check failure or conflict
+can appear without a new push.
 
 The cache lives in `${XDG_CACHE_HOME:-~/.cache}/pr-watch/`. A local credential fingerprint
 identifies the cached `gh api user` login. The token is never saved there. Each login folder holds
 search results and one private JSON file per repository, including PR titles, comments and reviews.
-Refreshes take a file lock and replace files atomically. Closed PRs drop out on the next successful
+Refreshes lock the login folder and replace files atomically. Closed PRs drop out on the next successful
 repository check. You can remove the cache directory while the watches are stopped. Snoozes and
 the history for `●` live separately.
 
