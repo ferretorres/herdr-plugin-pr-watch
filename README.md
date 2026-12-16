@@ -103,10 +103,10 @@ A PR is unsettled when checks are missing or unfinished, mergeability is unknown
 is requested. Even settled details expire after 30 minutes, so a later check failure or conflict
 can appear without a new push.
 
-The cache lives in `${XDG_CACHE_HOME:-~/.cache}/pr-watch/`. A local credential fingerprint
-identifies the cached `gh api user` login. The token is never saved there. Each login folder holds
-search results and one private JSON file per repository, including PR titles, comments and reviews.
-Refreshes lock the login folder and replace files atomically. Closed PRs drop out on the next successful
+The cache lives in `${XDG_CACHE_HOME:-~/.cache}/pr-watch/`. Each GitHub host and credential pair
+has a private folder named by its fingerprint. The token is never saved there. Each folder holds
+the login, search results and one JSON file per repository, including PR titles, comments and reviews.
+Refreshes lock that folder and replace files atomically. Closed PRs drop out on the next successful
 repository check. You can remove the cache directory while the watches are stopped. Snoozes and
 the history for `●` live separately.
 
