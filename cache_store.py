@@ -149,7 +149,6 @@ class Cache:
         path = self.folder / (repo.lower().replace("/", "+") + ".json")
         record = _read(path, self.scope)
         page = record.get("page", {})
-        previous = page.get("rows", {})
         if target.watched and not _fresh(record, self.interval):
             url = f"repos/{repo}/pulls?state=open&per_page=100&sort=updated&direction=desc"
             page = _get(self.gh, url, page, _versions)
@@ -164,16 +163,14 @@ class Cache:
             pr = detail["pr"]
             n = pr["number"]
             key = str(n)
-            if not _fresh(detail, MAX_DETAIL_AGE):
-                continue
-            if key in previous and previous[key] != versions.get(key):
+            if detail.get("version") != versions.get(key) or not _fresh(detail, MAX_DETAIL_AGE):
                 continue
             if n not in nodes:
                 if key in versions:
                     kept[n] = detail
                 continue
             # PRs outside the watched page have no REST version to validate.
-            by_number = not target.watched or key not in previous
+            by_number = not target.watched or key not in versions
             if not self.interval:
                 continue
             if not _fresh(detail, self.interval) and (
@@ -186,7 +183,7 @@ class Cache:
         # Checking the list (including a 304) must never renew a detail's age.
         for n, pr in nodes.items():
             if pr is not None and n not in kept:
-                kept[n] = {"checked": time.time(), "pr": pr}
+                kept[n] = {"checked": time.time(), "version": versions.get(str(n)), "pr": pr}
         _write(
             path,
             self.scope,
