@@ -1,14 +1,16 @@
 """Offline checks of PR watch (no GitHub calls)."""
+import fcntl
 import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from cache_store import locked_cache
 from pr_watch import analyse, mark_new
 
 ME, BOB = "me", "bob"
@@ -19,10 +21,10 @@ def pr(author=ME, commits=(), comments=(), reviews=(), threads=(), decision=None
     return {
         "number": 1, "title": "t", "url": "u", "isDraft": False, "updatedAt": "2026-01-09", "mergeable": mergeable,
         "reviewDecision": decision, "headRefName": "b", "author": {"login": author},
+        "statusCheckRollup": {"state": checks}, "viewerLatestReviewRequest": None,
         "reviewRequests": {"nodes": [{"requestedReviewer": {"login": r}} for r in requested]},
         "commits": {"nodes": [{"commit": {"oid": f"c{i}", "committedDate": d, "authoredDate": d, "messageHeadline": "m",
-                                          "author": {"user": {"login": who}, "name": who},
-                                          "statusCheckRollup": {"state": checks}}}
+                                          "author": {"user": {"login": who}, "name": who}}}
                               for i, (who, d) in enumerate(commits)]},
         "comments": {"nodes": [{"author": {"login": w}, "createdAt": d, "body": "hi", "url": f"c{d}"} for w, d in comments]},
         "reviews": {"nodes": [{"author": {"login": w}, "state": s, "submittedAt": d, "body": b, "url": f"r{d}"}
@@ -722,8 +724,9 @@ class CacheGitHub:
         elif path.startswith("repos/"):
             assert path.lower().startswith("repos/owner/repo/pulls?")
             assert params["state"] == ["open"] and params["per_page"] == ["100"]
-            data = [{"number": n, "updated_at": p["updatedAt"], "head": {"sha": self.heads.get(n, "a")}}
-                    for n, p in self.nodes.items()][100 * (page - 1):100 * page]
+            ordered = sorted(self.nodes.values(), key=lambda p: p["updatedAt"], reverse=True)
+            data = [{"number": p["number"], "updated_at": p["updatedAt"], "head": {"sha": self.heads.get(p["number"], "a")}}
+                    for p in ordered[100 * (page - 1):100 * page]]
             more = len(self.nodes) > 100 * page
         else:
             assert path.startswith("search/issues?") and params["per_page"] == ["100"]
@@ -752,7 +755,12 @@ class CacheGitHub:
 
 
 def cached_report(*flags):
-    return json.loads(cached_cli("--json", *flags)[0])
+    # Stop a real watch after one iteration so two callers can share its cache.
+    out = io.StringIO()
+    with patch.object(sys, "argv", ["pr_watch.py", "--watch", "300", "--json", *flags]), redirect_stdout(out), \
+            patch.object(pr_watch.time, "sleep", side_effect=StopIteration), suppress(StopIteration):
+        pr_watch.main()
+    return json.loads(out.getvalue())
 
 
 watch = ("--repo", "owner/repo")
@@ -792,7 +800,7 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     now.return_value += 300
     api.fail = "pulls"
     try:
-        cached_report(*watch)
+        cached_cli(*watch, "--json")
         raise AssertionError("stale repo returned after failed revalidation")
     except SystemExit as e:
         assert "no access" in str(e)
@@ -818,27 +826,73 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
         patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
         patch.object(pr_watch, "load_config", return_value={}), patch.object(pr_watch, "gh", CacheGitHub()) as api, \
         patch.object(pr_watch.time, "time", return_value=1700000000) as now:
+    # A list 304 or another PR's change must not renew an older detail.
+    api.nodes = {1: pr(), 2: dict(pr(), number=2)}
+    cached_report(*watch)
+    now.return_value += 300
+    api.heads[2] = "new"
+    cached_report(*watch)
+    assert api.batches[-1] == [2]
+    api.nodes[1]["mergeable"] = "CONFLICTING"
+    now.return_value += 1499
+    assert cached_report(*watch)["counts"]["you"] == 0 and len(api.batches) == 2
+    now.return_value += 1
+    expired = cached_report(*watch)
+    assert expired["prs"][0]["mergeable"] == "CONFLICTING", "a 30-minute detail must expire independently"
+    assert api.batches[-1] == [1]
+    now.return_value += 300
+    cached_report(*watch)
+    assert api.batches[-1] == [2]
+
+    # r and script reads must bypass fresh details as well as revalidating the list.
+    args = types.SimpleNamespace(no_cache=False, watch=300, mine=False, repos_file=None, bots=False,
+                                 new_hours=12, snooze=None, unsnooze=None)
+    api.nodes[1]["mergeable"] = "MERGEABLE"
+    api.batches.clear()
+    forced = pr_watch.fetch_all(["owner/repo"], args, force=True)
+    assert api.batches == [[1, 2]] and forced.prs[0].mergeable == "MERGEABLE"
+    api.nodes[1]["mergeable"] = "CONFLICTING"
+    assert json.loads(cached_cli(*watch, "--json")[0])["counts"]["you"] == 1
+    api.nodes[1]["mergeable"] = "MERGEABLE"
+    try:
+        cached_cli(*watch, "--exit-code")
+        raise AssertionError("expected the script's exit status")
+    except SystemExit as e:
+        assert e.code == 0
+    cached_report(*watch, "--exit-code")
+    assert api.batches == [[1, 2]] * 3
+print("ok")
+
+
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
+        patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "load_config", return_value={}), patch.object(pr_watch, "gh", CacheGitHub()) as api, \
+        patch.object(pr_watch.time, "time", return_value=1700000000) as now:
     api.nodes = {n: dict(pr(author=BOB), number=n, updatedAt="2026-01-01") for n in range(1, 103)}
     api.nodes[102] = dict(q0, number=102)
-    api.authored = [1] * 100 + [80]
+    api.authored = [1] * 100 + [80, 101]  # 101 falls outside the one watched page.
     api.requested = [90]
     mine = cached_report("--mine")
-    assert [p["number"] for p in mine["prs"]] == [1, 80, 90] and mine["prs"][-1]["needs_you"]
-    assert sorted(api.batches[0]) == [1, 80, 90]
+    assert [p["number"] for p in mine["prs"]] == [1, 80, 90, 101] and mine["prs"][2]["needs_you"]
+    assert sorted(api.batches[0]) == [1, 80, 90, 101]
+    assert not any(path.startswith("repos/") for path, _ in api.calls)
     api.calls.clear()
     both = cached_report(*watch, "--mine")
-    assert [p["number"] for p in both["prs"]] == [1, 80, 90, 102]
-    assert not api.calls and len(api.batches[-1]) == 49 and 102 in api.batches[-1]
+    assert [p["number"] for p in both["prs"]] == [1, 80, 90, 101, 102]
+    assert len(api.calls) == 1 and "sort=updated" in api.calls[0][0] and "direction=desc" in api.calls[0][0]
+    assert len(api.batches[-1]) == 49 and 102 in api.batches[-1]
     assert cached_report("--mine")["prs"] == mine["prs"] and len(api.batches) == 2
+    api.calls.clear()
     now.return_value += 300
     api.requested = []
-    assert [p["number"] for p in cached_report("--mine")["prs"]] == [1, 80]
-    assert sum(hit for path, hit in api.calls if path.startswith("repos/")) == 2
-    assert sum(hit for path, hit in api.calls if path.startswith("search/")) == 2 and len(api.batches) == 2
+    assert [p["number"] for p in cached_report("--mine")["prs"]] == [1, 80, 101]
+    assert not any(path.startswith("repos/") for path, _ in api.calls)
+    assert sum(hit for path, hit in api.calls if path.startswith("search/")) == 2
+    assert api.batches[-1] == [1, 80, 101]
     api.authored = list(range(1, 103))
     now.return_value += 300
     assert len(cached_report("--mine")["prs"]) == 102
-    assert sum(map(len, api.batches)) == 102 and len(api.batches) == 3
+    assert list(map(len, api.batches[-3:])) == [50, 50, 2]
 print("ok")
 
 
@@ -861,6 +915,13 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
         field = "statusContextCountsByState" if state == "PENDING" else "checkRunCountsByState"
         rollup = {"state": "FAILURE", "contexts": {field: [{"state": state, "count": 1}]}}
         api.nodes[n] = dict(head, number=n, statusCheckRollup=rollup)
+    api.nodes[10] = dict(head, number=10, statusCheckRollup=None)
+    api.nodes[11] = dict(head, number=11)
+    del api.nodes[11]["statusCheckRollup"]
+    api.nodes[12] = dict(head, number=12, statusCheckRollup={"state": "EXPECTED"})
+    for n, state in ((13, "WAITING"), (14, "REQUESTED")):
+        rollup = {"state": "FAILURE", "contexts": {"checkRunCountsByState": [{"state": state, "count": 1}]}}
+        api.nodes[n] = dict(head, number=n, statusCheckRollup=rollup)
     flags = (*watch, "--mine")
     cached_report(*flags)
     api.batches.clear()
@@ -870,7 +931,7 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     assert not api.calls and not api.batches
     now.return_value += 1
     cached_report(*flags)
-    assert api.batches == [[1, 2, 3, 5, 6, 7, 8, 9]], "refresh only unsettled PRs even on a 304"
+    assert api.batches == [[1, 2, 3, *range(5, 15)]], "refresh only unsettled PRs even on a 304"
     assert any(url.startswith("repos/") and hit for url, hit in api.calls)
     cached_report(*flags)
     assert len(api.batches) == 1
@@ -881,7 +942,7 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     api.nodes[3] = dict(pr(author=BOB), number=3)
     api.nodes[5] = dict(pr(author=BOB), number=5)
     api.requested = []
-    for n in (7, 8, 9):
+    for n in range(7, 15):
         rollup = {"state": "SUCCESS", "contexts": {
             "checkRunCountsByState": [{"state": "PENDING", "count": 0}], "statusContextCountsByState": None}}
         api.nodes[n] = dict(head, number=n, statusCheckRollup=rollup)
@@ -891,6 +952,24 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     assert len(api.batches) == 2
     now.return_value += 300
     assert cached_report(*flags, "--only", "you")["prs"] == actions and len(api.batches) == 2
+print("ok")
+
+
+# Different credentials for the same login must hold the same lock while writing the shared files.
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder):
+    api = CacheGitHub()
+    for token in ("first", "second"):
+        def credential(*args, token=token):
+            if args[:2] == ("auth", "token"):
+                return types.SimpleNamespace(returncode=0, stdout=token)
+            return api(*args)
+
+        with locked_cache(credential, 300), (Path(folder) / "pr-watch" / ME / ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise AssertionError("login folder not locked")
+            except BlockingIOError:
+                pass
 print("ok")
 
 
