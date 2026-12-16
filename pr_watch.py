@@ -10,8 +10,9 @@ last activity, merge conflicts, failing checks, and rebase notes ("I'm rebasing 
 of this one, please don't push"), wherever they were posted. ● marks PRs with something first seen in the last
 12 hours (--new-hours).
 
-Repositories, first match wins: --repo (repeatable), herdr's config folder for this plugin (config.json), or the
-GitHub repository of the current directory. Write it with: pr_watch.py --setup owner/name [owner/name ...]
+Repositories: --repo (repeatable) and --repos-file, otherwise the saved list or the current directory's
+GitHub repository. --mine adds your open PRs and review requests across GitHub.
+Save a list with: pr_watch.py --setup owner/name [owner/name ...]
 
 Usage:
   pr_watch.py                 one report
@@ -41,29 +42,32 @@ def config_path():
 CONFIG = config_path()
 STATE_DIR = os.environ.get("PR_WATCH_STATE_DIR") or os.path.expanduser("~/.cache/herdr-pr-watch")
 
+OPEN_PRS = """
+    pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { ...Details }
+    }
+"""
+
 QUERY = """
 query($owner: String!, $name: String!) {
   viewer { login }
-  repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes {
-        number title url isDraft updatedAt mergeable reviewDecision headRefName baseRefName
-        author { __typename login ... on User { name } }
-        reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login name } } } }
-        commits(last: 40) { nodes { commit {
-          oid authoredDate committedDate messageHeadline
-          author { user { login name } name }
-          statusCheckRollup { state }
-        } } }
-        comments(last: 40) { nodes { author { __typename login ... on User { name } } createdAt body url } }
-        reviews(last: 40) { nodes { author { __typename login ... on User { name } } state submittedAt body url } }
-        reviewThreads(last: 60) { nodes {
-          isResolved isOutdated path
-          comments(last: 20) { nodes { author { __typename login ... on User { name } } createdAt body url } }
-        } }
-      }
-    }
-  }
+  repository(owner: $owner, name: $name) { %s }
+}
+fragment Details on PullRequest {
+  number state title url isDraft updatedAt mergeable reviewDecision headRefName baseRefName
+  author { __typename login ... on User { name } }
+  reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login name } } } }
+  commits(last: 40) { nodes { commit {
+    oid authoredDate committedDate messageHeadline
+    author { user { login name } name }
+    statusCheckRollup { state }
+  } } }
+  comments(last: 40) { nodes { author { __typename login ... on User { name } } createdAt body url } }
+  reviews(last: 40) { nodes { author { __typename login ... on User { name } } state submittedAt body url } }
+  reviewThreads(last: 60) { nodes {
+    isResolved isOutdated path
+    comments(last: 20) { nodes { author { __typename login ... on User { name } } createdAt body url } }
+  } }
 }
 """
 
@@ -142,8 +146,11 @@ class GitHubError(RuntimeError):
     pass
 
 
-def gh_graphql(owner, name):
-    out = gh("api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}")
+READ_ERRORS = (GitHubError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError)
+
+
+def gh_graphql(owner, name, fields=OPEN_PRS):
+    out = gh("api", "graphql", "-f", f"query={QUERY % fields}", "-f", f"owner={owner}", "-f", f"name={name}")
     if out.returncode:
         raise GitHubError(f"gh api graphql failed: {out.stderr.strip()[:300]}")
     data = json.loads(out.stdout).get("data") or {}
@@ -231,7 +238,7 @@ def local_time(iso):
     return parse_time(iso).astimezone().strftime("%a %H:%M")
 
 
-def analyse(pr, me, bots):
+def analyse(pr, me, bots, *, review_requested=False):
     commits = [c["commit"] for c in pr["commits"]["nodes"]]
     comments = pr["comments"]["nodes"]
     reviews = [r for r in pr["reviews"]["nodes"] if r.get("submittedAt")]
@@ -280,7 +287,7 @@ def analyse(pr, me, bots):
     if role == "author" and pr["mergeable"] == "CONFLICTING":
         items.append(Item("conflict", "git", pr["updatedAt"], "merge conflict with the base branch", pr["url"]))
     requested = [n["requestedReviewer"].get("login") for n in pr["reviewRequests"]["nodes"] if n["requestedReviewer"]]
-    if role == "reviewer" and me in requested:
+    if role == "reviewer" and (review_requested or me in requested):
         items.append(Item("review-request", login(pr), pr["updatedAt"], "your review is requested", pr["url"]))
 
     items.sort(key=lambda i: i.when)
@@ -532,7 +539,7 @@ def plan(pr, rebase, me):
     return any(st["you"] for st in steps), " · ".join(st["text"] for st in steps), ask
 
 
-def report(prs, me, rebases, only=None, errors=()):
+def report(prs, me, rebases, only=None, errors=(), *, repos=None):
     """The decisions as plain data for scripts and agents (schema pr-watch/1, see README)."""
     out = []
     for pr in sorted(prs, key=lambda p: (p.repo, p.number)):
@@ -551,7 +558,7 @@ def report(prs, me, rebases, only=None, errors=()):
             "head": pr.head, "snoozed": pr.snoozed, "agents": pr.agents,
         })
     return {"schema": "pr-watch/1", "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "viewer": me, "repos": sorted({p.repo for p in prs}),
+            "viewer": me, "repos": sorted(repos if repos is not None else {p.repo for p in prs}),
             "counts": {"you": sum(p["needs_you"] for p in out), "notyou": sum(not p["needs_you"] for p in out)},
             "prs": out, "errors": list(errors)}
 
@@ -820,21 +827,26 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
 
 
+REPO = re.compile(r"[\w-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
+
+
 def check_access(repos):
     if gh("auth", "status", timeout=20).returncode:
         sys.exit("gh is not logged in: run `gh auth login` first.")
     for repo in repos:
-        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        if not REPO.fullmatch(repo):
             sys.exit(f"{repo!r} is not owner/name")
         if gh("repo", "view", repo, "--json", "name", timeout=20).returncode:
             sys.exit(f"Can't read {repo} with your gh login: check the name and your access.")
 
 
 def repos_to_watch(args, cfg):
-    if args.repo:
-        return args.repo
+    if args.repo or args.repos_file is not None:
+        return args.repo or []
     if cfg.get("repos"):
         return cfg["repos"]
+    if args.mine:
+        return []
     # The plugin folder is itself a git clone: never mistake it for a repository to watch.
     here = os.path.realpath(HERE)
     cwd = os.path.realpath(os.getcwd())
@@ -843,6 +855,25 @@ def repos_to_watch(args, cfg):
     if out is not None and out.returncode == 0 and out.stdout.strip():
         return [out.stdout.strip()]
     sys.exit("No repository to watch. Run `pr_watch.py --add-repo owner/name`, pass --repo, or start it inside a clone.")
+
+
+def file_repos(path, errors):
+    repos = []
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for number, line in enumerate(f, 1):
+                repo = line.strip()
+                if not repo or repo.startswith("#"):
+                    continue
+                if REPO.fullmatch(repo):
+                    repos.append(repo)
+                else:
+                    errors.append(f"{path}:{number}: expected owner/name")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        errors.append(str(e))
+    return repos
 
 
 def manage_config(args, cfg):
@@ -876,17 +907,61 @@ def manage_config(args, cfg):
     return did or args.show_config
 
 
-def run(repo, args):
+@dataclass
+class Repository:
+    name: str
+    watched: bool = False
+    authored: set[int] = field(default_factory=set)
+    requested: set[int] = field(default_factory=set)
+
+
+def search_mine(targets, errors):
+    succeeded = False
+    for flag in ("--author", "--review-requested"):
+        try:
+            out = gh("search", "prs", flag, "@me", "--state", "open", "--limit", "1000", "--json", "repository,number")
+            if out.returncode:
+                raise GitHubError(one_line(clean(out.stderr), 300))
+            for hit in json.loads(out.stdout):
+                repo = hit["repository"]["nameWithOwner"]
+                number = int(hit["number"])
+                if not REPO.fullmatch(repo):
+                    raise GitHubError("expected owner/name in search results")
+                target = targets.setdefault(repo.lower(), Repository(repo))
+                numbers = target.authored if flag == "--author" else target.requested
+                numbers.add(number)
+            succeeded = True
+        except READ_ERRORS as e:
+            errors.append(f"gh search prs {flag} @me: {e}")
+    if not succeeded and not targets:
+        raise GitHubError("; ".join(errors))
+
+
+def run(target, args, errors):
+    repo = target.name
     owner, name = repo.split("/")
     data = gh_graphql(owner, name)
     me = data["viewer"]["login"]
     prs = []
     nodes = data["repository"]["pullRequests"]["nodes"]
+    matches = target.authored | target.requested
+    # A search hit can be older than the 50 most recently updated PRs. Fetch only the missing numbers.
+    missing = sorted(matches.difference(pr["number"] for pr in nodes))
+    for start in range(0, len(missing), 50):
+        fields = " ".join(f"pr{n}: pullRequest(number: {n}) {{ ...Details }}" for n in missing[start:start + 50])
+        try:
+            extra = gh_graphql(owner, name, fields)["repository"]
+            nodes.extend(pr for pr in extra.values() if pr and pr["state"] == "OPEN")
+        except READ_ERRORS as e:
+            errors.append(f"{repo} (additional PRs): {e}")
     for pr in nodes:
+        number = pr["number"]
+        if not target.watched and number not in matches:
+            continue
         requested = [n["requestedReviewer"].get("login") for n in pr["reviewRequests"]["nodes"] if n["requestedReviewer"]]
         involved = login(pr) == me or me in requested or any(login(r) == me for r in pr["reviews"]["nodes"])
-        if involved:
-            p = analyse(pr, me, args.bots)
+        if involved or number in matches:
+            p = analyse(pr, me, args.bots, review_requested=number in target.requested)
             p.repo = repo
             prs.append(p)
     seen = load_seen(repo)
@@ -905,29 +980,53 @@ def run(repo, args):
                 snoozes[p.number] = {i.key for i in p.items}
             if p.number in (args.unsnooze or []):
                 snoozes.pop(p.number, None)
-    save_snoozes(repo, apply_snoozes(prs, snoozes))
+    keep = apply_snoozes(prs, snoozes)
+    if not target.watched or missing:  # Never clear a snooze just because a partial view omitted the PR.
+        unseen = snoozes.keys() - {p.number for p in prs}
+        keep.update({n: snoozes[n] for n in unseen})
+    save_snoozes(repo, keep)
     fresh = sum(1 for p in prs if not p.snoozed for i in p.items if i.first and needs_you(i))  # snoozed: quiet
     rebases = {(repo, n): note for n, note in rebase_notes(nodes, me).items()}
     return prs, me, fresh, rebases
 
 
+@dataclass
+class Refresh:
+    prs: list[PullRequest] = field(default_factory=list)
+    me: str = ""
+    fresh: int = 0
+    rebases: dict = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    repos: list[str] = field(default_factory=list)
+
+
 def fetch_all(repos, args):
     """Read every repository. One that can't be read (renamed, no access) is reported in `errors` and the
     others still show; only when none can be read is it an error."""
-    prs, rebases, fresh, me, errors = [], {}, 0, "", []
+    result = Refresh()
+    if args.repos_file is not None:
+        repos = repos + file_repos(args.repos_file, result.errors)
+    targets = {}
     for repo in repos:
+        targets.setdefault(repo.lower(), Repository(repo, watched=True))
+    if args.mine:
+        search_mine(targets, result.errors)
+    for target in targets.values():
         try:
-            p, who, f, r = run(repo, args)
-        except (GitHubError, subprocess.TimeoutExpired) as e:
-            errors.append(f"{repo}: {e}")
+            p, who, f, r = run(target, args, result.errors)
+        except READ_ERRORS as e:
+            result.errors.append(f"{target.name}: {e}")
             continue
-        me = who or me
-        prs, fresh = prs + p, fresh + f
-        rebases.update(r)
-    if errors and len(errors) == len(repos):
-        raise GitHubError("; ".join(errors))
-    agent_links(prs)
-    return prs, me, fresh, rebases, errors
+        result.repos.append(target.name)
+        result.me = who or result.me
+        result.prs.extend(p)
+        result.fresh += f
+        result.rebases.update(r)
+    if targets and not result.repos:
+        raise GitHubError("; ".join(result.errors))
+    if result.prs:
+        agent_links(result.prs)
+    return result
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\]8;;[^\x1b]*\x1b\\")
@@ -1108,20 +1207,21 @@ def what_table(row_meta):
 def tui(args, d, repos, cfg):
     """Full-screen view: drag a │ in a table header to resize that column (saved), click or d for details,
     enter opens the PR in the browser, r refreshes, q quits. GitHub is read in a background thread."""
-    state = {"data": None, "error": "", "fresh": 0}
+    state = {"data": None, "error": ""}
     wake = threading.Event()
 
     def refresh():
         while True:
             try:
-                state["data"] = fetch_all(repos, args)
-                failed = state["data"][4]
+                data = fetch_all(repos, args)
+                state["data"] = data
+                failed = data.errors
                 state["error"] = f"⚠ not shown: {'; '.join(failed)}" if failed else ""
-                if state["data"][2]:
+                if data.fresh:
                     sys.stdout.write("\a")
                     if not args.no_notify:
-                        notify(state["data"][0], state["data"][3], state["data"][1])
-            except (GitHubError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError) as e:
+                        notify(data.prs, data.rebases, data.me)
+            except READ_ERRORS as e:
                 state["error"] = f"⚠ GitHub read failed, showing the last data: {e}"  # keep the last data, say so
             wake.wait(args.watch or 300)
             wake.clear()
@@ -1139,10 +1239,11 @@ def tui(args, d, repos, cfg):
         tty.setcbreak(fd)
         while True:
             cols, rows_ = shutil.get_terminal_size((120, 40))
-            if state["data"] is None:
+            snapshot = state["data"]
+            if snapshot is None:
                 lines, meta = ["PR watch · reading GitHub…"], [None]
             else:
-                prs, me, _, rebases, _ = state["data"]
+                prs, me, rebases = snapshot.prs, snapshot.me, snapshot.rebases
                 lines, meta = build(prs, me, rebases, not args.no_colour, cols, d, sel)
             rows_idx = [i for i, m in enumerate(meta) if m and m[0] == "row"]
             specs_now = {t: layout(d["columns"], widths_for(d, t), cols - 2) for t in ("you", "notyou")}
@@ -1302,14 +1403,12 @@ def tui(args, d, repos, cfg):
                         flash = f"jumped to {pr.agents[0]['where']}"
                     else:
                         flash = f"no herdr agent found for #{pr.number}"
-                elif tok in ("Y", "A") and state["data"]:
-                    prs_, me_, _, reb_, _ = state["data"]
-                    text_ = plain_report(prs_, me_, reb_, "you" if tok == "Y" else None)
+                elif tok in ("Y", "A") and snapshot:
+                    text_ = plain_report(snapshot.prs, snapshot.me, snapshot.rebases, "you" if tok == "Y" else None)
                     what_ = "the YOU section" if tok == "Y" else "everything"
                     flash = f"copied {what_} to the clipboard" if copy_to_clipboard(text_) else "copy failed"
-                elif tok == "t" and state["data"]:
-                    prs_, me_, _, reb_, _ = state["data"]
-                    if not text_view(out, fd, plain_report(prs_, me_, reb_), mouse_on):
+                elif tok == "t" and snapshot:
+                    if not text_view(out, fd, plain_report(snapshot.prs, snapshot.me, snapshot.rebases), mouse_on):
                         return
                 elif tok in ("y", "u") and cur is not None:
                     _, pr, _, text, ask = meta[cur]
@@ -1329,7 +1428,11 @@ def main():
     g.add_argument("--remove-repo", action="append", metavar="OWNER/NAME", help="stop watching it (repeatable)")
     g.add_argument("--setup", nargs="+", metavar="OWNER/NAME", help="replace the list of repositories")
     g.add_argument("--show-config", action="store_true", help="print the config file and exit")
-    g.add_argument("--repo", action="append", metavar="OWNER/NAME", help="watch only these, this run (not saved)")
+    g = ap.add_argument_group("repositories (this run)")
+    g.add_argument("--repo", action="append", metavar="OWNER/NAME", help="watch these instead of saved repos (repeatable)")
+    g.add_argument("--repos-file", metavar="PATH",
+                   help="read one owner/name per line each refresh, plus --repo, ignoring saved repos")
+    g.add_argument("--mine", action="store_true", help="also find your open PRs and review requests across GitHub")
     v = ap.add_argument_group("display (this run; add --save to keep them)")
     v.add_argument("--columns", metavar="A,B,…", help=f"columns in order, from: {', '.join(COLUMNS)}")
     v.add_argument("--width", action="append", metavar="COL=N", help="column width, 0 = fill the rest (repeatable)")
@@ -1363,17 +1466,18 @@ def main():
         return tui(args, d, repos, cfg)
     while True:
         try:
-            prs, me, fresh, rebases, failed = fetch_all(repos, args)
+            data = fetch_all(repos, args)
         except GitHubError as e:
             if not args.watch:
                 sys.exit(str(e))
             print(f"\033[2J\033[H⚠ {e} · retrying in {args.watch} s", flush=True)
             time.sleep(args.watch)
             continue
-        if failed and not args.json:
-            print("\n".join(f"⚠ not shown: {e}" for e in failed), file=sys.stderr)
+        prs, me, rebases = data.prs, data.me, data.rebases
+        if data.errors and not args.json:
+            print("\n".join(f"⚠ not shown: {e}" for e in data.errors), file=sys.stderr)
         if args.json:
-            print(json.dumps(report(prs, me, rebases, args.only, failed), indent=2))
+            print(json.dumps(report(prs, me, rebases, args.only, data.errors, repos=data.repos), indent=2))
         else:
             need = sum(plan(p, rebases.get((p.repo, p.number)), me)[0] for p in prs)
             if args.only:  # same filter for the text view
@@ -1384,7 +1488,7 @@ def main():
                 size = shutil.get_terminal_size((120, 40))
                 text = fit_height(text, size.lines, size.columns)
             print(text)
-            if args.watch and fresh:  # something new that needs you appeared in this refresh
+            if args.watch and data.fresh:  # something new that needs you appeared in this refresh
                 print("\a", end="", flush=True)
                 if not args.no_notify:
                     notify(prs, rebases, me)

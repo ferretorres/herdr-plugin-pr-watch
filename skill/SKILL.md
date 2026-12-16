@@ -22,7 +22,10 @@ python3 "$PRW" --json              # all PRs
 python3 "$PRW" --exit-code         # 3 = something needs the user, 0 = nothing
 ```
 
-Add `--repo owner/name` to look at one repository. With no `--repo`, it uses the repositories in the user's config.
+Use `--mine` to include open PRs the user wrote or was asked to review across GitHub.
+Use `--repo owner/name` or `--repos-file PATH` to replace the saved list for this run. The file has one
+`owner/name` per line and is read again on every refresh. Both options can be combined with `--mine`.
+Check `errors` for skipped lines, failed searches and unreadable repositories before reporting an empty list.
 The output schema is `pr-watch/1`; the README describes it. For each PR, read these fields:
 
 - `needs_you`, `summary`: the decision and the one-line sentence.
