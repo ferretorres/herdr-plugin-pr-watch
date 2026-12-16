@@ -861,6 +861,12 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
         assert e.code == 0
     cached_report(*watch, "--exit-code")
     assert api.batches == [[1, 2]] * 3
+
+    # A fresh script read for #1 must leave the other pane's fresh #2 alone.
+    api.batches.clear()
+    assert [p["number"] for p in json.loads(cached_cli("--mine", "--json")[0])["prs"]] == [1]
+    assert len(cached_report(*watch)["prs"]) == 2
+    assert api.batches == [[1]], "narrow reads must not evict other watches' details"
 print("ok")
 
 
