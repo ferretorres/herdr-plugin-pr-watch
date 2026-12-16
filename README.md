@@ -83,9 +83,33 @@ Each invalid line gets a warning. A missing file also gives a warning and the wa
 An empty file gives no warning. Both contribute no repositories. Edit the file while the pane is
 open and the next refresh picks up additions and removals. Press `r` to refresh now.
 
-`--mine` runs two searches each refresh using your signed-in `gh` account. It works on its own or with
+`--mine` uses two searches with your signed-in `gh` account. It works on its own or with
 the saved list, `--repo` or `--repos-file`. Each PR appears once under its repository, even when several
 sources find it. Removing a repository from the file still leaves any matches from `--mine` or `--repo`.
+
+## Shared cache
+
+Panes and scripts using the same `gh` login and credential share GitHub reads automatically.
+Each run uses its own `--watch` interval (default 300 seconds) to decide when to check again.
+Press `r` in the pane to check now. Use `--no-cache` for a direct read, including checks and
+mergeability that may change without a PR update or a new head commit.
+
+```sh
+python3 pr_watch.py --mine --json --no-cache
+```
+
+After the interval, PR watch checks each page of open PRs and searches with the last ETag when
+GitHub supplied one. [Authenticated 304 responses use no primary rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
+Search can omit ETags, so `--mine` can still use search quota on quiet refreshes. PR watch fetches
+GraphQL details in batches for missing PRs and those whose `updated_at` or head SHA changed.
+It recalculates actions, snoozes and notifications locally. A failed check is reported as an error.
+
+The cache lives in `${XDG_CACHE_HOME:-~/.cache}/pr-watch/`. A local credential fingerprint
+identifies the cached `gh api user` login. The token is never saved there. Each login folder holds
+search results and one private JSON file per repository, including PR titles, comments and reviews.
+Refreshes take a file lock and replace files atomically. Closed PRs drop out on the next successful
+repository check. You can remove the cache directory while the watches are stopped. Snoozes and
+the history for `●` live separately.
 
 ## Full-screen mode
 
