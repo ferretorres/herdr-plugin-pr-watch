@@ -164,19 +164,24 @@ class Cache:
             pr = detail["pr"]
             n = pr["number"]
             key = str(n)
-            if n not in nodes and key not in versions:
+            if not _fresh(detail, MAX_DETAIL_AGE):
                 continue
             if key in previous and previous[key] != versions.get(key):
                 continue
+            if n not in nodes:
+                if key in versions:
+                    kept[n] = detail
+                continue
             # PRs outside the watched page have no REST version to validate.
-            by_number = key not in previous or (not target.watched and n in nodes)
-            limit = MAX_DETAIL_AGE
-            if by_number or n in target.requested or unsettled(pr, self.login):
-                limit = min(limit, self.interval)
-            if self.interval and _fresh(detail, limit):
-                kept[n] = detail
-                if n in nodes:
-                    nodes[n] = pr
+            by_number = not target.watched or key not in previous
+            if not self.interval:
+                continue
+            if not _fresh(detail, self.interval) and (
+                by_number or n in target.requested or unsettled(pr, self.login)
+            ):
+                continue
+            kept[n] = detail
+            nodes[n] = pr
         yield nodes
         # Checking the list (including a 304) must never renew a detail's age.
         for n, pr in nodes.items():
