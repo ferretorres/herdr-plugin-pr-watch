@@ -862,6 +862,10 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     cached_report(*watch, "--exit-code")
     assert api.batches == [[1, 2]] * 3
 
+    api.nodes[1]["mergeable"] = "CONFLICTING"
+    assert "merge conflict" in cached_cli(*watch)[0], "plain one-shot output must be fresh"
+    assert api.batches == [[1, 2]] * 4
+
     # A fresh script read for #1 must leave the other pane's fresh #2 alone.
     api.batches.clear()
     assert [p["number"] for p in json.loads(cached_cli("--mine", "--json")[0])["prs"]] == [1]
