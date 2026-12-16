@@ -99,10 +99,32 @@ def _index(pages):
     return {n: (updated, sha) for page in pages for n, updated, sha in page["rows"]}
 
 
-@dataclass
-class Pulls:
-    versions: dict
-    nodes: dict
+def head_checks(pr):
+    if "statusCheckRollup" in pr:
+        return pr["statusCheckRollup"] or {}
+    # Earlier cache entries stored the rollup on each commit.
+    commits = pr["commits"]["nodes"]
+    return (commits[-1]["commit"].get("statusCheckRollup") or {}) if commits else {}
+
+
+def viewer_requested(pr, viewer):
+    return bool(pr.get("viewerLatestReviewRequest")) or any(
+        (request["requestedReviewer"] or {}).get("login") == viewer
+        for request in pr["reviewRequests"]["nodes"]
+    )
+
+
+def unsettled(pr, viewer):
+    if pr["mergeable"] == "UNKNOWN" or viewer_requested(pr, viewer):
+        return True
+    checks = head_checks(pr)
+    active = {"PENDING", "QUEUED", "IN_PROGRESS"}
+    # A failed rollup may still have a queued check or a pending commit status.
+    return checks.get("state") in active or any(
+        group["count"] and group["state"] in active
+        for groups in (checks.get("contexts") or {}).values()
+        for group in groups or []
+    )
 
 
 @dataclass
@@ -136,7 +158,8 @@ class Cache:
         return [hit for page in pages for hit in page["rows"]]
 
     @contextmanager
-    def pulls(self, repo):
+    def pulls(self, target):
+        repo = target.name
         path = self.folder / (repo.lower().replace("/", "+") + ".json")
         record = _read(path, self.scope)
         old = record.get("pages", [])
@@ -146,22 +169,22 @@ class Cache:
         checked = time.time() if refresh else record["checked"]
         versions = _index(pages)
         before = _index(old) if refresh else versions
-        # Retain other panes' details only while the same PR version is still open.
-        nodes = {}
-        for pr in record.get("details", []):
+        # Keep the updated-first window of OPEN_PRS. None marks a detail we need to fetch.
+        nodes = dict.fromkeys(
+            sorted(versions, key=lambda n: versions[n][0], reverse=True)
+        )
+        details = record.get("details", [])
+        for pr in details:
             n = pr["number"]
-            if n in versions and versions[n] == before.get(n):
-                nodes[n] = pr
-        count = len(nodes)
-        yield Pulls(versions, nodes)
-        if refresh or len(nodes) != count:
-            _write(
-                path,
-                self.scope,
-                checked=checked,
-                pages=pages,
-                details=list(nodes.values()),
-            )
+            if n not in versions or versions[n] != before.get(n):
+                continue
+            if refresh and (n in target.requested or unsettled(pr, self.login)):
+                continue
+            nodes[n] = pr
+        yield nodes
+        kept = [pr for pr in nodes.values() if pr is not None]
+        if refresh or len(kept) != len(details):
+            _write(path, self.scope, checked=checked, pages=pages, details=kept)
 
 
 @contextmanager

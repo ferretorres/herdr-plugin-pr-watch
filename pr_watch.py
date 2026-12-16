@@ -26,7 +26,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from cache_store import REPO, GitHubError, locked_cache
+from cache_store import REPO, GitHubError, head_checks, locked_cache, viewer_requested
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ID = "ferretorres.pr-watch"
@@ -60,10 +60,17 @@ fragment Details on PullRequest {
   number state title url isDraft updatedAt mergeable reviewDecision headRefName baseRefName
   author { __typename login ... on User { name } }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login name } } } }
+  viewerLatestReviewRequest { id }
+  statusCheckRollup {
+    state
+    contexts(first: 1) {
+      checkRunCountsByState { state count }
+      statusContextCountsByState { state count }
+    }
+  }
   commits(last: 40) { nodes { commit {
     oid authoredDate committedDate messageHeadline
     author { user { login name } name }
-    statusCheckRollup { state }
   } } }
   comments(last: 40) { nodes { author { __typename login ... on User { name } } createdAt body url } }
   reviews(last: 40) { nodes { author { __typename login ... on User { name } } state submittedAt body url } }
@@ -294,14 +301,13 @@ def analyse(pr, me, bots, *, review_requested=False):
             items.append(Item(kind, who, c["committedDate"], one_line(c["messageHeadline"]),
                               f"{pr['url']}/commits/{c['oid']}"))
 
-    checks = ((commits[-1].get("statusCheckRollup") or {}).get("state") if commits else None) or "NONE"
-    if role == "author" and checks in ("FAILURE", "ERROR"):
+    checks = head_checks(pr).get("state") or "NONE"
+    if role == "author" and commits and checks in ("FAILURE", "ERROR"):
         items.append(Item("checks", "ci", commits[-1]["committedDate"], f"checks {checks.lower()} on the last commit",
                           f"{pr['url']}/checks"))
     if role == "author" and pr["mergeable"] == "CONFLICTING":
         items.append(Item("conflict", "git", pr["updatedAt"], "merge conflict with the base branch", pr["url"]))
-    requested = [n["requestedReviewer"].get("login") for n in pr["reviewRequests"]["nodes"] if n["requestedReviewer"]]
-    if role == "reviewer" and (review_requested or me in requested):
+    if role == "reviewer" and (review_requested or viewer_requested(pr, me)):
         items.append(Item("review-request", login(pr), pr["updatedAt"], "your review is requested", pr["url"]))
 
     items.sort(key=lambda i: i.when)
@@ -980,28 +986,25 @@ def uncached_prs(target, matches, errors):
 def cached_prs(target, matches, errors, cache):
     repo = target.name
     owner, name = repo.split("/")
-    with cache.pulls(repo) as pulls:
-        # The REST list is in creation order. Keep the same updated-first window as OPEN_PRS.
-        latest = []
-        if target.watched:
-            latest = sorted(pulls.versions, key=lambda n: pulls.versions[n][0], reverse=True)[:50]
-        extra = sorted(matches.intersection(pulls.versions).difference(latest))
+    with cache.pulls(target) as pulls:
+        latest = list(pulls)[:50] if target.watched else []
+        extra = sorted(matches.intersection(pulls).difference(latest))
         selected = latest + extra
-        changed = [n for n in selected if n not in pulls.nodes]
+        changed = [n for n in selected if pulls[n] is None]
         partial = bool(extra)
         for start in range(0, len(changed), 50):
             try:
                 page = gh_graphql(owner, name, changed[start:start + 50])
             except READ_ERRORS as e:
-                if not any(n in pulls.nodes for n in selected):
+                if not any(pulls[n] for n in selected):
                     raise
                 errors.append(f"{repo} (additional PRs): {e}")
                 partial = True
                 continue
             if page.viewer != cache.login:
                 raise GitHubError("gh account changed during refresh")
-            pulls.nodes.update({pr["number"]: pr for pr in page.nodes})
-        nodes = [pulls.nodes[n] for n in selected if n in pulls.nodes]
+            pulls.update({pr["number"]: pr for pr in page.nodes})
+        nodes = [pulls[n] for n in selected if pulls[n] is not None]
         return PullRequestPage(cache.login, nodes, partial=partial)
 
 
@@ -1020,8 +1023,7 @@ def run(target, args, errors, cache=None):
         number = pr["number"]
         if not target.watched and number not in matches:
             continue
-        requested = [n["requestedReviewer"].get("login") for n in pr["reviewRequests"]["nodes"] if n["requestedReviewer"]]
-        involved = login(pr) == me or me in requested or any(login(r) == me for r in pr["reviews"]["nodes"])
+        involved = login(pr) == me or viewer_requested(pr, me) or any(login(r) == me for r in pr["reviews"]["nodes"])
         if involved or number in matches:
             p = analyse(pr, me, args.bots, review_requested=number in target.requested)
             p.repo = repo
