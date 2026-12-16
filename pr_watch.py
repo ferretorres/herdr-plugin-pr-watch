@@ -26,7 +26,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from cache_store import REPO, GitHubError, head_checks, locked_cache, viewer_requested
+from cache_store import REPO, GitHubError, locked_cache, viewer_requested
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ID = "ferretorres.pr-watch"
@@ -301,7 +301,7 @@ def analyse(pr, me, bots, *, review_requested=False):
             items.append(Item(kind, who, c["committedDate"], one_line(c["messageHeadline"]),
                               f"{pr['url']}/commits/{c['oid']}"))
 
-    checks = head_checks(pr).get("state") or "NONE"
+    checks = (pr.get("statusCheckRollup") or {}).get("state") or "NONE"
     if role == "author" and commits and checks in ("FAILURE", "ERROR"):
         items.append(Item("checks", "ci", commits[-1]["committedDate"], f"checks {checks.lower()} on the last commit",
                           f"{pr['url']}/checks"))
@@ -983,20 +983,17 @@ def uncached_prs(target, matches, errors):
     return page
 
 
-def cached_prs(target, matches, errors, cache):
+def cached_prs(target, errors, cache):
     repo = target.name
     owner, name = repo.split("/")
     with cache.pulls(target) as pulls:
-        latest = list(pulls)[:50] if target.watched else []
-        extra = sorted(matches.intersection(pulls).difference(latest))
-        selected = latest + extra
-        changed = [n for n in selected if pulls[n] is None]
-        partial = bool(extra)
+        changed = [n for n, pr in pulls.items() if pr is None]
+        partial = len(pulls) > 50
         for start in range(0, len(changed), 50):
             try:
                 page = gh_graphql(owner, name, changed[start:start + 50])
             except READ_ERRORS as e:
-                if not any(pulls[n] for n in selected):
+                if not any(pulls.values()):
                     raise
                 errors.append(f"{repo} (additional PRs): {e}")
                 partial = True
@@ -1004,7 +1001,7 @@ def cached_prs(target, matches, errors, cache):
             if page.viewer != cache.login:
                 raise GitHubError("gh account changed during refresh")
             pulls.update({pr["number"]: pr for pr in page.nodes})
-        nodes = [pulls[n] for n in selected if pulls[n] is not None]
+        nodes = [pr for pr in pulls.values() if pr is not None]
         return PullRequestPage(cache.login, nodes, partial=partial)
 
 
@@ -1016,7 +1013,7 @@ def run(target, args, errors, cache=None):
     if cache is None:
         page = uncached_prs(target, matches, errors)
     else:
-        page = cached_prs(target, matches, errors, cache)
+        page = cached_prs(target, errors, cache)
     me, nodes = page.viewer, page.nodes
     prs = []
     for pr in nodes:
@@ -1069,7 +1066,8 @@ def fetch_all(repos, args, *, initial=False, force=False):
         targets.setdefault(repo.lower(), Repository(repo, watched=True))
     session = nullcontext()
     if not args.no_cache and (targets or args.mine):
-        session = locked_cache(gh, 0 if force else (args.watch or 300))
+        script = not args.watch and (args.json or args.exit_code)
+        session = locked_cache(gh, 0 if force or script else (args.watch or 300))
     try:
         with session as cache:
             if args.mine:
