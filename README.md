@@ -25,7 +25,8 @@ It looks at the open PRs you authored or review, and reads:
 
 `‚óè` marks PRs with something new in the last 12 hours. When something new needs you, the terminal bell rings,
 and you get a herdr toast (with `[ui.toast] delivery = "herdr"` in herdr's config) or, failing that, a macOS
-notification. `--no-notify` keeps only the bell. Nothing rings on the first run.
+notification. `--no-notify` keeps only the bell. The first refresh after startup is quiet.
+Later refreshes can ring even for a repository that just appeared through `--mine`.
 It refreshes every 5 minutes. It is read-only: it never writes to GitHub.
 
 ## Setup
@@ -78,8 +79,9 @@ python3 pr_watch.py --tui --watch 300 --repos-file repos.txt --mine
 ```
 
 Put one `owner/name` per line in `repos.txt`. Blank lines and lines starting with `#` are ignored.
-Each invalid line gets a warning. A missing or empty file contributes no repositories. Edit the file
-while the pane is open and the next refresh picks up additions and removals. Press `r` to refresh now.
+Each invalid line gets a warning. A missing file also gives a warning and the watch continues.
+An empty file gives no warning. Both contribute no repositories. Edit the file while the pane is
+open and the next refresh picks up additions and removals. Press `r` to refresh now.
 
 `--mine` runs two searches each refresh using your signed-in `gh` account. It works on its own or with
 the saved list, `--repo` or `--repos-file`. Each PR appears once under its repository, even when several
@@ -228,7 +230,8 @@ Remove it: `herdr plugin uninstall ferretorres.pr-watch`. The saved state for `‚
 These rules use keywords. They can be wrong, so the question is quoted under each "reply" line.
 
 Limits:
-- The 50 most recently updated open PRs per repository, plus older matches from `--mine`.
+- In watched repositories, the 50 most recently updated open PRs plus older matches from `--mine`.
+  In repositories found only by `--mine`, PR watch reads just the matching PRs, including their rebase notes.
   [GitHub search](https://docs.github.com/en/rest/search/search#about-search) returns up to 1,000 results
   per search, separately for authored PRs and review requests.
 - The last 40 comments, reviews and commits of each PR.

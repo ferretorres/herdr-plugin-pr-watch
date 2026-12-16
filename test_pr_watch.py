@@ -691,7 +691,13 @@ with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder)
         if contents is not None:
             path.write_text(contents)
         output, warnings = cli(*source, "--json")
-        assert json.loads(output)["repos"] == [] and not warnings and not github.called
+        result = json.loads(output)
+        assert result["repos"] == [] and not warnings and not github.called
+        if contents is None:
+            assert len(result["errors"]) == 1 and str(path) in result["errors"][0]
+            assert str(path) in cli(*source)[1]
+        else:
+            assert not result["errors"]
 
     path.write_text(" # projects\nowner/repo\n\nmissing-slash\n owner/other.repo \na/b/c\nOwner/Repo\n")
     output, warnings = cli(*source, "--repo", "owner/repo", "--repo", "owner/extra", "--json")
@@ -724,6 +730,15 @@ def search_result(*hits):
     return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows))
 
 
+def matched_response(query, *nodes):
+    assert "pullRequests(" not in query
+    aliases = {f"pr{p['number']}": dict(p, state=p.get("state", "OPEN")) for p in nodes
+               if f"pullRequest(number: {p['number']})" in query}
+    assert aliases and len(aliases) == query.count("pullRequest(number:")
+    data = {"viewer": {"login": ME}, "repository": aliases}
+    return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+
+
 def mine_gh(*args):
     if args[:2] == ("search", "prs"):
         assert args[args.index("--state") + 1] == "open" and int(args[args.index("--limit") + 1]) == 1000
@@ -735,10 +750,13 @@ def mine_gh(*args):
         return search_result(("owner/other", 1))
     assert args[:2] == ("api", "graphql")
     reviewed = dict(pr(author=BOB, reviews=[(ME, "APPROVED", "2026-01-01", "")]), number=3)
-    if "name=repo" in args or "name=Repo" in args:
+    if "name=repo" in args:
+        assert "pullRequests(" in args[3]
         return repo_response([pr(), reviewed])
+    if "name=Repo" in args:
+        return matched_response(args[3], pr())
     if "name=other" in args:
-        return repo_response([pr(author=BOB, requested=[ME]), dict(q0, number=2), reviewed])
+        return matched_response(args[3], pr(author=BOB, requested=[ME]), dict(q0, number=2))
     if "name=gone" in args:
         return types.SimpleNamespace(returncode=1, stderr="no access")
     raise AssertionError(args)
@@ -749,6 +767,7 @@ with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder)
         patch.object(pr_watch, "gh", side_effect=mine_gh) as github:
     # A bare --mine works in the plugin folder. An old review alone is outside the two searches.
     result = json.loads(cli("--mine", "--json")[0])
+    assert github.call_count == 4 and result["viewer"] == ME
     assert [(p["repo"], p["number"]) for p in result["prs"]] == [
         ("Owner/Repo", 1), ("owner/other", 1), ("owner/other", 2)]
 
@@ -790,16 +809,19 @@ with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder)
         if "pullRequests(" in query:
             return repo_response([dict(pr(author=BOB), number=n) for n in range(1, 51)])
         assert all(f"pullRequest(number: {n})" in query for n in (51, 52, 53))
-        extra = {"pr51": dict(pr(mergeable="CONFLICTING"), number=51, state="OPEN"),
-                 "pr52": dict(pr(), number=52, state="CLOSED"),
-                 "pr53": dict(pr(author=BOB), number=53, state="OPEN")}
-        return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"repository": extra}}))
+        return matched_response(query, dict(pr(mergeable="CONFLICTING"), number=51),
+                                dict(pr(), number=52, state="CLOSED"), dict(pr(author=BOB), number=53))
 
     github.side_effect = older_matches
     pr_watch.save_snoozes("owner/busy", {4: {"before"}})
+    github.reset_mock()
     result = json.loads(cli("--mine", "--repos-file", str(Path(folder) / "missing"), "--json")[0])
+    assert github.call_count == 3
     assert [(p["number"], p["steps"][0]["kind"]) for p in result["prs"]] == [(51, "update-base"), (53, "review")]
     assert pr_watch.load_snoozes("owner/busy") == {4: {"before"}}
+    github.reset_mock()
+    watched = json.loads(cli("--mine", "--repo", "owner/busy", "--json")[0])
+    assert github.call_count == 4 and watched["prs"] == result["prs"]
 
     # Losing the extra page must not hide a repository's regular rows.
     def failed_details(*args):
@@ -824,4 +846,53 @@ with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder)
         raise AssertionError("expected a failed refresh")
     except SystemExit as e:
         assert "--author" in str(e) and "--review-requested" in str(e)
+print("ok")
+
+
+# The first refresh stays quiet even with saved history. A new repository on the next refresh must ring.
+with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"):
+    requests = [("owner/first", 1)]
+
+    def review_requests(*args):
+        if "--author" in args:
+            return search_result()
+        if "--review-requested" in args:
+            return search_result(*requests)
+        number = 1 if "name=first" in args else 2
+        return matched_response(args[3], dict(pr(author=BOB, requested=[ME]), number=number))
+
+    args = types.SimpleNamespace(mine=True, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
+    pr_watch.save_seen("owner/first", {"prior activity": pr_watch.time.time()})
+    with patch.object(pr_watch, "gh", review_requests):
+        first = pr_watch.fetch_all([], args, initial=True)
+        assert first.fresh == 0 and not first.prs[0].items[0].first
+        requests.append(("owner/second", 2))
+        second = pr_watch.fetch_all([], args, initial=False)
+        assert second.fresh == 1 and [p.repo for p in second.prs if any(i.first for i in p.items)] == ["owner/second"]
+        assert pr_watch.fetch_all([], args, initial=False).fresh == 0
+print("ok")
+
+
+# Malformed payloads are read errors. Programming errors in the decision rules must propagate.
+with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"):
+    args = types.SimpleNamespace(mine=False, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
+    for malformed in ({}, None):
+        data = {"viewer": malformed, "repository": {"pullRequests": {"nodes": []}}}
+        broken = types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+        with patch.object(pr_watch, "gh", side_effect=[broken, repo_response([pr()])]):
+            result = pr_watch.fetch_all(["owner/bad", "owner/good"], args)
+            assert result.repos == ["owner/good"] and len(result.errors) == 1 and "owner/bad" in result.errors[0]
+        broken_search = types.SimpleNamespace(returncode=0, stdout=json.dumps([malformed]))
+        with patch.object(pr_watch, "gh", side_effect=[broken_search, search_result()]):
+            errors = []
+            pr_watch.search_mine({}, errors)
+            assert len(errors) == 1 and "--author" in errors[0]
+    for bug in (KeyError("bug"), TypeError("bug")):
+        with patch.object(pr_watch, "gh", return_value=repo_response([pr()])), \
+                patch.object(pr_watch, "analyse", side_effect=bug):
+            try:
+                pr_watch.fetch_all(["owner/repo"], args)
+                raise AssertionError("expected the original error")
+            except (KeyError, TypeError) as e:
+                assert e is bug
 print("ok")
