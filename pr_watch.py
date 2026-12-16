@@ -1066,8 +1066,7 @@ def fetch_all(repos, args, *, initial=False, force=False):
         targets.setdefault(repo.lower(), Repository(repo, watched=True))
     session = nullcontext()
     if not args.no_cache and (targets or args.mine):
-        script = not args.watch and (args.json or args.exit_code)
-        session = locked_cache(gh, 0 if force or script else (args.watch or 300))
+        session = locked_cache(gh, 0 if force else (args.watch or 0))
     try:
         with session as cache:
             if args.mine:
@@ -1292,7 +1291,7 @@ def tui(args, d, repos, cfg):
                         notify(data.prs, data.rebases, data.me)
             except READ_ERRORS as e:
                 state["error"] = f"⚠ GitHub read failed, showing the last data: {e}"  # keep the last data, say so
-            force = wake.wait(args.watch or 300)
+            force = wake.wait(args.watch)
             wake.clear()
 
     threading.Thread(target=refresh, daemon=True).start()
@@ -1533,6 +1532,7 @@ def main():
     d = display_settings(args, cfg)
     repos = repos_to_watch(args, cfg)
     if args.tui:
+        args.watch = args.watch or 300
         return tui(args, d, repos, cfg)
     initial = True
     while True:

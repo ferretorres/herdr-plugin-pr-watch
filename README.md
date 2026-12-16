@@ -89,9 +89,9 @@ sources find it. Removing a repository from the file still leaves any matches fr
 
 ## Shared cache
 
-Watches using the same `gh` credential share reads. Press `r` to fetch all visible PR details now.
-One-shot `--json` and `--exit-code` runs also fetch fresh details. With `--watch`, they follow
-the specified interval. Use `--no-cache` to bypass the cache entirely.
+Watches using the same `gh` credential share reads. Press `r` in the TUI to fetch fresh details now.
+Every one-shot run (without `--watch` or `--tui`) fetches fresh details, including plain text,
+`--json` and `--exit-code`. Use `--no-cache` to bypass the cache entirely.
 
 Every refresh interval (default 300 seconds), PR watch checks one page of the 100 most recently
 updated open PRs per watched repository. It reads PRs found only by `--mine` by number.
