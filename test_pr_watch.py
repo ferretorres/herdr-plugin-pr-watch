@@ -891,7 +891,8 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
     assert len(api.calls) == 1 and "sort=updated" in api.calls[0][0] and "direction=desc" in api.calls[0][0]
     assert both["prs"][0]["mergeable"] == "CONFLICTING", "first watched list must replace pre-push details"
     assert sorted(api.batches[1] + api.batches[2]) == [*range(1, 50), 80, 90, 102]
-    assert cached_report("--mine")["prs"] == both["prs"][:-1] and len(api.batches) == 3
+    again = cached_report("--mine")["prs"]
+    assert again[0]["mergeable"] == "CONFLICTING" and again[1:] == mine["prs"][1:] and len(api.batches) == 3
     api.calls.clear()
     now.return_value += 300
     api.requested = []
