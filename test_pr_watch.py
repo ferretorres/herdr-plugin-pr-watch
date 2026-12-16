@@ -842,6 +842,58 @@ with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folde
 print("ok")
 
 
+# No new commit or timestamp. One failure can mask another check that is still running.
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
+        patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "load_config", return_value={}), patch.object(pr_watch, "gh", CacheGitHub()) as api, \
+        patch.object(pr_watch.time, "time", return_value=1700000000) as now:
+    head = pr(commits=[(ME, "2026-01-01")], requested=[BOB])
+    api.nodes = {
+        1: dict(head, statusCheckRollup={"state": "PENDING"}),
+        2: dict(head, number=2, mergeable="UNKNOWN"),
+        3: dict(pr(author=BOB, requested=[ME]), number=3),
+        4: dict(head, number=4),
+        5: dict(pr(author=BOB), number=5, viewerLatestReviewRequest={"id": "review"}),
+        6: dict(pr(author=BOB), number=6),
+    }
+    api.requested = [6]  # --mine can find a request outside the named reviewers.
+    for n, state in enumerate(("QUEUED", "IN_PROGRESS", "PENDING"), 7):
+        field = "statusContextCountsByState" if state == "PENDING" else "checkRunCountsByState"
+        rollup = {"state": "FAILURE", "contexts": {field: [{"state": state, "count": 1}]}}
+        api.nodes[n] = dict(head, number=n, statusCheckRollup=rollup)
+    flags = (*watch, "--mine")
+    cached_report(*flags)
+    api.batches.clear()
+    api.calls.clear()
+    now.return_value += 299
+    cached_report(*flags)
+    assert not api.calls and not api.batches
+    now.return_value += 1
+    cached_report(*flags)
+    assert api.batches == [[1, 2, 3, 5, 6, 7, 8, 9]], "refresh only unsettled PRs even on a 304"
+    assert any(url.startswith("repos/") and hit for url, hit in api.calls)
+    cached_report(*flags)
+    assert len(api.batches) == 1
+
+    # A red check and a merge conflict must appear, a withdrawn request must disappear.
+    api.nodes[1] = dict(head, statusCheckRollup={"state": "FAILURE"})
+    api.nodes[2]["mergeable"] = "CONFLICTING"
+    api.nodes[3] = dict(pr(author=BOB), number=3)
+    api.nodes[5] = dict(pr(author=BOB), number=5)
+    api.requested = []
+    for n in (7, 8, 9):
+        rollup = {"state": "SUCCESS", "contexts": {
+            "checkRunCountsByState": [{"state": "PENDING", "count": 0}], "statusContextCountsByState": None}}
+        api.nodes[n] = dict(head, number=n, statusCheckRollup=rollup)
+    now.return_value += 300
+    actions = cached_report(*flags, "--only", "you")["prs"]
+    assert [(p["number"], p["steps"][0]["kind"]) for p in actions] == [(1, "fix-checks"), (2, "update-base")]
+    assert len(api.batches) == 2
+    now.return_value += 300
+    assert cached_report(*flags, "--only", "you")["prs"] == actions and len(api.batches) == 2
+print("ok")
+
+
 # Two simultaneous readers of the same cold account must share the network work.
 with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
         patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
