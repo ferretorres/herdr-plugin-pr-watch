@@ -1,9 +1,13 @@
 """Offline checks of PR watch (no GitHub calls)."""
 import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from pr_watch import analyse, mark_new
 
@@ -316,14 +320,14 @@ except SystemExit as e:
 finally:
     os.chdir(old_cwd); pr_watch.gh = old_gh
 # One repository that can't be read is reported; the others still show. All failing is an error.
-def fake_run(target, args, errors):
+def fake_run(target, args, errors, cache=None):
     if target.name == "o/gone":
         raise pr_watch.GitHubError("can't read o/gone: check the name and your access")
     return [], "me", 0, {}
 
 
 with patch.object(pr_watch, "run", fake_run), patch.object(pr_watch, "agent_links"):
-    args = types.SimpleNamespace(repos_file=None, mine=False)
+    args = types.SimpleNamespace(repos_file=None, mine=False, no_cache=True)
     got = pr_watch.fetch_all(["o/ok", "o/gone"], args)
     assert got.me == "me" and got.errors == ["o/gone: can't read o/gone: check the name and your access"], got
     assert got.repos == ["o/ok"]
@@ -669,7 +673,7 @@ assert copied[-1].splitlines()[0] == wait2.url and "…" not in copied[-1], copi
 print("ok")
 
 
-def cli(*flags):
+def cached_cli(*flags):
     out, err = io.StringIO(), io.StringIO()
     with patch.object(sys, "argv", ["pr_watch.py", *flags]), redirect_stdout(out), redirect_stderr(err):
         pr_watch.main()
@@ -679,6 +683,190 @@ def cli(*flags):
 def repo_response(nodes):
     data = {"viewer": {"login": ME}, "repository": {"pullRequests": {"nodes": nodes}}}
     return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+
+
+class CacheGitHub:
+    """Only the gh process is fake. Each refresh reads the same on-disk cache."""
+    def __init__(self):
+        self.login = ME
+        self.nodes = {1: q0, 2: dict(pr(), number=2)}
+        self.heads = {}
+        self.authored = [1]
+        self.requested = []
+        self.calls = []
+        self.batches = []
+        self.fail = ""
+
+    def __call__(self, *args):
+        if args[:2] == ("auth", "token"):
+            return types.SimpleNamespace(returncode=0, stdout=f"private-token-{self.login}\n")
+        if args[:2] == ("api", "graphql"):
+            query = args[3]
+            assert "pullRequests(" not in query, "cache should only request changed PR numbers"
+            batch = [int(n) for n in re.findall(r"pullRequest\(number: (\d+)\)", query)]
+            assert 0 < len(batch) <= 50
+            self.batches.append(batch)
+            if self.fail == "graphql":
+                return types.SimpleNamespace(returncode=1, stderr="details failed")
+            data = {"viewer": {"login": self.login}, "repository": {
+                f"pr{n}": dict(self.nodes[n], state="OPEN") for n in batch}}
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+
+        assert args[0] == "api" and "-i" in args
+        path = next(a.lstrip("/") for a in args[1:] if a.lstrip("/").startswith(("user", "repos/", "search/")))
+        params = parse_qs(urlsplit(path).query)
+        page = int(params.get("page", ["1"])[0])
+        more, validator = False, True
+        if path == "user":
+            data = {"login": self.login}
+        elif path.startswith("repos/"):
+            assert path.lower().startswith("repos/owner/repo/pulls?")
+            assert params["state"] == ["open"] and params["per_page"] == ["100"]
+            data = [{"number": n, "updated_at": p["updatedAt"], "head": {"sha": self.heads.get(n, "a")}}
+                    for n, p in self.nodes.items()][100 * (page - 1):100 * page]
+            more = len(self.nodes) > 100 * page
+        else:
+            assert path.startswith("search/issues?") and params["per_page"] == ["100"]
+            query = params["q"][0]
+            validator = "author:@me" in query
+            assert validator or "review-requested:@me" in query
+            hits = self.authored if validator else self.requested
+            more = len(hits) > 100 * page
+            data = {"total_count": len(hits), "items": [
+                {"repository_url": "https://api.github.com/repos/Owner/Repo", "number": n}
+                for n in hits[100 * (page - 1):100 * page]]}
+
+        tag = f'W/"{hash(json.dumps(data))}"'
+        conditional = next((a for a in args if a.lower().startswith("if-none-match:")), "")
+        unchanged = validator and conditional == f"If-None-Match: {tag}"
+        self.calls.append((path, unchanged))
+        if self.fail and self.fail in path:
+            return types.SimpleNamespace(returncode=1, stdout="HTTP/2.0 403 Forbidden\n\n{}", stderr="no access")
+        if unchanged:
+            # gh api -i can exit nonzero and omit Link on a 304.
+            return types.SimpleNamespace(returncode=1, stdout="HTTP/2.0 304 Not Modified\n\n", stderr="gh: HTTP 304")
+        headers = f"eTaG: {tag}\n" if validator else ""
+        if more:
+            headers += f'Link: <https://api.github.com/{path}&page={page + 1}>; rel="next"\n'
+        return types.SimpleNamespace(returncode=0, stdout=f"HTTP/2.0 200 OK\n{headers}\n{json.dumps(data)}")
+
+
+def cached_report(*flags):
+    return json.loads(cached_cli("--json", *flags)[0])
+
+
+watch = ("--repo", "owner/repo")
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
+        patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "load_config", return_value={}), patch.object(pr_watch, "gh", CacheGitHub()) as api, \
+        patch.object(pr_watch.time, "time", return_value=1700000000) as now:
+    first = cached_report(*watch)
+    assert first["counts"] == {"you": 1, "notyou": 1} and sorted(api.batches[0]) == [1, 2]
+    root = Path(folder) / "pr-watch"
+    repo_files = list((root / ME).glob("*.json"))
+    assert len(repo_files) == 1 and repo_files[0].stat().st_mode & 0o077 == 0
+    assert not any("private-token-" in f.read_text() for f in root.rglob("*.json"))
+
+    # A second process sees the same details, but applies its own filters and snoozes.
+    api.calls.clear()
+    now.return_value += 299
+    assert cached_report(*watch, "--only", "you")["prs"] == [first["prs"][0]]
+    assert cached_report(*watch, "--snooze", "1")["prs"][0]["snoozed"]
+    assert not api.calls and len(api.batches) == 1
+    now.return_value += 1
+    assert cached_report(*watch, "--unsnooze", "1")["prs"] == first["prs"]
+    assert any(path.startswith("repos/") and hit for path, hit in api.calls) and len(api.batches) == 1
+
+    # A changed timestamp, a head-only push, a closed PR and a new PR.
+    api.nodes[1] = dict(q0, title="updated", updatedAt="2026-01-10")
+    now.return_value += 300
+    assert cached_report(*watch)["prs"][0]["title"] == "updated" and api.batches[-1] == [1]
+    api.heads[2] = "b"
+    del api.nodes[1]
+    api.nodes[3] = dict(pr(), number=3)
+    now.return_value += 300
+    assert [p["number"] for p in cached_report(*watch)["prs"]] == [2, 3]
+    assert sorted(api.batches[-1]) == [2, 3]
+
+    # Failed revalidation must not make stale data fresh. Missing details retry even on 304.
+    now.return_value += 300
+    api.fail = "pulls"
+    try:
+        cached_report(*watch)
+        raise AssertionError("stale repo returned after failed revalidation")
+    except SystemExit as e:
+        assert "no access" in str(e)
+    api.heads[2] = "c"
+    api.fail = "graphql"
+    partial = cached_report(*watch)
+    assert partial["errors"] and [p["number"] for p in partial["prs"]] == [3]
+    api.fail = ""
+    assert len(cached_report(*watch)["prs"]) == 2 and api.batches[-2:] == [[2], [2]]
+
+    repo_files[0].write_text("{")
+    assert len(cached_report(*watch)["prs"]) == 2 and sorted(api.batches[-1]) == [2, 3]
+    api.login = BOB
+    assert cached_report(*watch)["viewer"] == BOB and not cached_report(*watch)["prs"]
+    assert (root / BOB).is_dir()
+    api.login = ME
+    api.calls.clear()
+    assert cached_report(*watch)["viewer"] == ME and not api.calls
+print("ok")
+
+
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
+        patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "load_config", return_value={}), patch.object(pr_watch, "gh", CacheGitHub()) as api, \
+        patch.object(pr_watch.time, "time", return_value=1700000000) as now:
+    api.nodes = {n: dict(pr(author=BOB), number=n, updatedAt="2026-01-01") for n in range(1, 103)}
+    api.nodes[102] = dict(q0, number=102)
+    api.authored = [1] * 100 + [80]
+    api.requested = [90]
+    mine = cached_report("--mine")
+    assert [p["number"] for p in mine["prs"]] == [1, 80, 90] and mine["prs"][-1]["needs_you"]
+    assert sorted(api.batches[0]) == [1, 80, 90]
+    api.calls.clear()
+    both = cached_report(*watch, "--mine")
+    assert [p["number"] for p in both["prs"]] == [1, 80, 90, 102]
+    assert not api.calls and len(api.batches[-1]) == 49 and 102 in api.batches[-1]
+    assert cached_report("--mine")["prs"] == mine["prs"] and len(api.batches) == 2
+    now.return_value += 300
+    api.requested = []
+    assert [p["number"] for p in cached_report("--mine")["prs"]] == [1, 80]
+    assert sum(hit for path, hit in api.calls if path.startswith("repos/")) == 2
+    assert sum(hit for path, hit in api.calls if path.startswith("search/")) == 2 and len(api.batches) == 2
+    api.authored = list(range(1, 103))
+    now.return_value += 300
+    assert len(cached_report("--mine")["prs"]) == 102
+    assert sum(map(len, api.batches)) == 102 and len(api.batches) == 3
+print("ok")
+
+
+# Two simultaneous readers of the same cold account must share the network work.
+with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_CACHE_HOME=folder), \
+        patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "gh", CacheGitHub()) as api:
+    args = types.SimpleNamespace(no_cache=False, watch=5, mine=True, repos_file=None, bots=False,
+                                 new_hours=12, snooze=None, unsnooze=None)
+    start = threading.Barrier(2)
+
+    def poll():
+        start.wait(timeout=5)
+        return pr_watch.fetch_all(["owner/repo"], args, initial=True)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        panes = [pool.submit(poll) for _ in range(2)]
+        assert all(len(pane.result().prs) == 2 for pane in panes)
+    assert len(api.calls) == 4 and len(api.batches) == 1
+    api.heads[1] = "changed"
+    with patch.object(pr_watch.time, "time", return_value=pr_watch.time.time() + 6):
+        pr_watch.fetch_all(["owner/repo"], args)
+    assert api.batches[-1] == [1]
+print("ok")
+
+
+def cli(*flags):
+    return cached_cli("--no-cache", *flags)
 
 
 # A file replaces the saved list even while missing or empty. Explicit flags still apply.
@@ -861,7 +1049,7 @@ with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder)
         number = 1 if "name=first" in args else 2
         return matched_response(args[3], dict(pr(author=BOB, requested=[ME]), number=number))
 
-    args = types.SimpleNamespace(mine=True, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
+    args = types.SimpleNamespace(no_cache=True, mine=True, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
     pr_watch.save_seen("owner/first", {"prior activity": pr_watch.time.time()})
     with patch.object(pr_watch, "gh", review_requests):
         first = pr_watch.fetch_all([], args, initial=True)
@@ -875,7 +1063,7 @@ print("ok")
 
 # Malformed payloads are read errors. Programming errors in the decision rules must propagate.
 with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder), patch.object(pr_watch, "agent_links"):
-    args = types.SimpleNamespace(mine=False, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
+    args = types.SimpleNamespace(no_cache=True, mine=False, repos_file=None, bots=False, new_hours=12, snooze=None, unsnooze=None)
     for malformed in ({}, None):
         data = {"viewer": malformed, "repository": {"pullRequests": {"nodes": []}}}
         broken = types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
