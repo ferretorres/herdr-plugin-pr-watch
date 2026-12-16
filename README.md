@@ -40,7 +40,8 @@ It refreshes every 5 minutes. It is read-only: it never writes to GitHub.
    Update it later with `herdr plugin update ferretorres.pr-watch`. To work on a clone instead, use
    `herdr plugin link /path/to/herdr-plugin-pr-watch`.
 
-3. Add the repositories to watch. This checks that your `gh` login can read them. They are saved in
+3. Add the repositories to watch, or skip this step if you use [`--mine` or `--repos-file`](#repositories).
+   Adding repositories checks that your `gh` login can read them. They are saved in
    `~/.config/herdr/plugins/config/ferretorres.pr-watch/config.json`, outside the plugin folder, so an update
    keeps them. `herdr plugin list --json` shows the plugin folder (`plugin_root`).
 
@@ -65,8 +66,24 @@ Requirements: herdr 0.9.1 or later, `python3` 3.9 or later, `gh`. No other packa
 | `--remove-repo owner/name` | stop watching it |
 | `--setup owner/name â€¦` | replace the whole list |
 | `--show-config` | print the config file |
-| `--repo owner/name` | watch only this, for this run (not saved) |
+| `--repo owner/name` | watch this instead of the saved repositories (repeatable) |
+| `--repos-file PATH` | reread a list on every refresh, together with any `--repo` flags, ignoring the saved list |
+| `--mine` | also show open PRs you wrote or have been asked to review, in any repository |
 | `--group repo` / `none` / `auto` | one section per repository, or all together (`auto`: sections when 2+ repos) |
+
+```sh
+python3 pr_watch.py --mine --json
+python3 pr_watch.py --repo owner/repo --repos-file repos.txt
+python3 pr_watch.py --tui --watch 300 --repos-file repos.txt --mine
+```
+
+Put one `owner/name` per line in `repos.txt`. Blank lines and lines starting with `#` are ignored.
+Each invalid line gets a warning. A missing or empty file contributes no repositories. Edit the file
+while the pane is open and the next refresh picks up additions and removals. Press `r` to refresh now.
+
+`--mine` runs two searches each refresh using your signed-in `gh` account. It works on its own or with
+the saved list, `--repo` or `--repos-file`. Each PR appears once under its repository, even when several
+sources find it. Removing a repository from the file still leaves any matches from `--mine` or `--repo`.
 
 ## Full-screen mode
 
@@ -171,9 +188,10 @@ only added under the same version.
 ```
 
 - `needs_you` is true when at least one step has `"you": true`.
-- `errors` lists the repositories that could not be read this time (renamed, no access, a GitHub error), each
-  with the reason. The other repositories still show; the full-screen view names the failed ones in its footer.
-  Only when no repository can be read does the run fail.
+- `repos` lists all repositories read successfully, including those found by `--mine` and those with no
+  rows to show. The pane header counts only repositories with visible PRs.
+- `errors` lists file warnings, failed searches and repositories that could not be read, with the reason.
+  Other results still show. The full-screen view reports failures in its footer.
 - Step kinds that need you: `reply`, `answer-threads`, `address-changes`, `fix-checks`, `update-base`, `review`,
   `re-review`, `merge`.
 - Step kinds that only inform: `waiting`, `pull`, `hold`, `resolve`, `posted`, `snoozed`.
@@ -210,7 +228,9 @@ Remove it: `herdr plugin uninstall ferretorres.pr-watch`. The saved state for `â
 These rules use keywords. They can be wrong, so the question is quoted under each "reply" line.
 
 Limits:
-- Up to 50 open PRs for each repository.
+- The 50 most recently updated open PRs per repository, plus older matches from `--mine`.
+  [GitHub search](https://docs.github.com/en/rest/search/search#about-search) returns up to 1,000 results
+  per search, separately for authored PRs and review requests.
 - The last 40 comments, reviews and commits of each PR.
 
 ## Check

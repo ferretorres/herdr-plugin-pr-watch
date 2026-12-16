@@ -1,5 +1,10 @@
+"""Offline checks of PR watch (no GitHub calls)."""
 import json
-"""Offline check of the decision rules in pr_watch.analyse (no GitHub calls)."""
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
 from pr_watch import analyse, mark_new
 
 ME, BOB = "me", "bob"
@@ -304,30 +309,30 @@ old_cwd, old_gh = os.getcwd(), pr_watch.gh
 pr_watch.gh = lambda *a, **k: (_ for _ in ()).throw(AssertionError("gh called"))
 os.chdir(pr_watch.HERE)
 try:
-    pr_watch.repos_to_watch(types.SimpleNamespace(repo=None), {})
+    pr_watch.repos_to_watch(types.SimpleNamespace(repo=None, repos_file=None, mine=False), {})
     raise AssertionError("expected exit")
 except SystemExit as e:
     assert "No repository to watch" in str(e)
 finally:
     os.chdir(old_cwd); pr_watch.gh = old_gh
 # One repository that can't be read is reported; the others still show. All failing is an error.
-def fake_run(repo, args):
-    if repo == "o/gone":
+def fake_run(target, args, errors):
+    if target.name == "o/gone":
         raise pr_watch.GitHubError("can't read o/gone: check the name and your access")
     return [], "me", 0, {}
-real_run, real_links = pr_watch.run, pr_watch.agent_links
-pr_watch.run, pr_watch.agent_links = fake_run, lambda prs: None
-try:
-    got = pr_watch.fetch_all(["o/ok", "o/gone"], None)
-    assert got[1] == "me" and got[4] == ["o/gone: can't read o/gone: check the name and your access"], got
+
+
+with patch.object(pr_watch, "run", fake_run), patch.object(pr_watch, "agent_links"):
+    args = types.SimpleNamespace(repos_file=None, mine=False)
+    got = pr_watch.fetch_all(["o/ok", "o/gone"], args)
+    assert got.me == "me" and got.errors == ["o/gone: can't read o/gone: check the name and your access"], got
+    assert got.repos == ["o/ok"]
     try:
-        pr_watch.fetch_all(["o/gone"], None)
+        pr_watch.fetch_all(["o/gone"], args)
         raise AssertionError("expected GitHubError")
     except pr_watch.GitHubError as e:
         assert "o/gone" in str(e)
-    assert pr_watch.report([], "me", {}, None, got[4])["errors"] == got[4]
-finally:
-    pr_watch.run, pr_watch.agent_links = real_run, real_links
+    assert pr_watch.report([], "me", {}, None, got.errors)["errors"] == got.errors
 print("ok")
 
 # A narrow pane: the widest columns shrink until the table fits, so no line is wider than the pane.
@@ -410,16 +415,16 @@ def run_tui(cols, rows, keys, d, prs):
         def flush(self):
             pass
 
-    real = sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config, pr_watch.copy_to_clipboard
+    real = sys.stdin, sys.stdout, pr_watch.save_config, pr_watch.copy_to_clipboard
     sys.stdin, sys.stdout = types.SimpleNamespace(fileno=lambda: slave), Screen()
-    pr_watch.fetch_all = lambda repos, args: (prs, ME, 0, {}, [])
     pr_watch.save_config = lambda cfg: saved.append(copy.deepcopy(cfg))
     pr_watch.copy_to_clipboard = lambda text: copied.append(text) or True
     os.environ.update(COLUMNS=str(cols), LINES=str(rows))
     try:
-        pr_watch.tui(types.SimpleNamespace(watch=300, no_colour=False, no_notify=True), d, ["o/r"], {})
+        with patch.object(pr_watch, "fetch_all", return_value=pr_watch.Refresh(prs=prs, me=ME)):
+            pr_watch.tui(types.SimpleNamespace(watch=300, no_colour=False, no_notify=True), d, ["o/r"], {})
     finally:
-        sys.stdin, sys.stdout, pr_watch.fetch_all, pr_watch.save_config, pr_watch.copy_to_clipboard = real
+        sys.stdin, sys.stdout, pr_watch.save_config, pr_watch.copy_to_clipboard = real
         del os.environ["COLUMNS"], os.environ["LINES"]
         os.close(master), os.close(slave)
     return frames, saved
@@ -661,4 +666,162 @@ frames, _ = run_tui(40, 20, ["d"] + select2, fresh(), [wait2])
 marked = strip_ansi(frames[-2][y - 1])
 assert frames[-2][y - 1].startswith("\x1b[7m") and marked.endswith("…") and shown_width(marked) == 39, marked
 assert copied[-1].splitlines()[0] == wait2.url and "…" not in copied[-1], copied[-1]
+print("ok")
+
+
+def cli(*flags):
+    out, err = io.StringIO(), io.StringIO()
+    with patch.object(sys, "argv", ["pr_watch.py", *flags]), redirect_stdout(out), redirect_stderr(err):
+        pr_watch.main()
+    return out.getvalue(), err.getvalue()
+
+
+def repo_response(nodes):
+    data = {"viewer": {"login": ME}, "repository": {"pullRequests": {"nodes": nodes}}}
+    return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": data}))
+
+
+# A file replaces the saved list even while missing or empty. Explicit flags still apply.
+with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder), \
+        patch.object(pr_watch, "load_config", return_value={"repos": ["owner/saved"]}), \
+        patch.object(pr_watch, "agent_links"), patch.object(pr_watch, "gh", return_value=repo_response([])) as github:
+    path = Path(folder) / "repos"
+    source = ["--repos-file", str(path)]
+    for contents in (None, "", "  # comment\n\n"):
+        if contents is not None:
+            path.write_text(contents)
+        output, warnings = cli(*source, "--json")
+        assert json.loads(output)["repos"] == [] and not warnings and not github.called
+
+    path.write_text(" # projects\nowner/repo\n\nmissing-slash\n owner/other.repo \na/b/c\nOwner/Repo\n")
+    output, warnings = cli(*source, "--repo", "owner/repo", "--repo", "owner/extra", "--json")
+    result = json.loads(output)
+    assert result["repos"] == ["owner/extra", "owner/other.repo", "owner/repo"] and github.call_count == 3
+    assert len(result["errors"]) == 2 and ":4:" in result["errors"][0] and ":6:" in result["errors"][1]
+    output, warnings = cli(*source)
+    assert len(warnings.splitlines()) == 2 and "0 repos" in output
+
+    # Run two iterations of the same watch. The first repo must disappear on the second refresh.
+    path.write_text("owner/first\n")
+    github.reset_mock()
+
+    def next_refresh(seconds):
+        if path.read_text() == "owner/second\n":
+            raise KeyboardInterrupt
+        path.write_text("owner/second\n")
+
+    with patch.object(pr_watch.time, "sleep", next_refresh):
+        try:
+            cli(*source, "--watch", "300")
+        except KeyboardInterrupt:
+            pass
+    assert [c.args[-1] for c in github.call_args_list] == ["name=first", "name=second"]
+print("ok")
+
+
+def search_result(*hits):
+    rows = [{"repository": {"nameWithOwner": repo}, "number": n} for repo, n in hits]
+    return types.SimpleNamespace(returncode=0, stdout=json.dumps(rows))
+
+
+def mine_gh(*args):
+    if args[:2] == ("search", "prs"):
+        assert args[args.index("--state") + 1] == "open" and int(args[args.index("--limit") + 1]) == 1000
+        assert set(args[args.index("--json") + 1].split(",")) == {"repository", "number"}
+        if "--author" in args:
+            assert args[args.index("--author") + 1] == "@me"
+            return search_result(("Owner/Repo", 1), ("owner/other", 2), ("owner/other", 2))
+        assert args[args.index("--review-requested") + 1] == "@me"
+        return search_result(("owner/other", 1))
+    assert args[:2] == ("api", "graphql")
+    reviewed = dict(pr(author=BOB, reviews=[(ME, "APPROVED", "2026-01-01", "")]), number=3)
+    if "name=repo" in args or "name=Repo" in args:
+        return repo_response([pr(), reviewed])
+    if "name=other" in args:
+        return repo_response([pr(author=BOB, requested=[ME]), dict(q0, number=2), reviewed])
+    if "name=gone" in args:
+        return types.SimpleNamespace(returncode=1, stderr="no access")
+    raise AssertionError(args)
+
+
+with TemporaryDirectory() as folder, patch.object(pr_watch, "STATE_DIR", folder), \
+        patch.object(pr_watch, "load_config", return_value={}) as config, patch.object(pr_watch, "agent_links"), \
+        patch.object(pr_watch, "gh", side_effect=mine_gh) as github:
+    # A bare --mine works in the plugin folder. An old review alone is outside the two searches.
+    result = json.loads(cli("--mine", "--json")[0])
+    assert [(p["repo"], p["number"]) for p in result["prs"]] == [
+        ("Owner/Repo", 1), ("owner/other", 1), ("owner/other", 2)]
+
+    # Saved repos keep their usual coverage. Each search runs once and each repo is read once.
+    config.return_value = {"repos": ["owner/repo"]}
+    github.reset_mock()
+    result = json.loads(cli("--mine", "--json")[0])
+    assert github.call_count == 4 and result["repos"] == ["owner/other", "owner/repo"]
+    assert result["counts"] == {"you": 2, "notyou": 2} and result["errors"] == []
+    assert [(p["repo"], p["number"], p["steps"][0]["kind"]) for p in result["prs"]] == [
+        ("owner/other", 1, "review"), ("owner/other", 2, "reply"),
+        ("owner/repo", 1, "waiting"), ("owner/repo", 3, "waiting")]
+    path = Path(folder) / "repos"
+    path.write_text("owner/repo\nowner/gone\n")
+    output, warnings = cli("--mine", "--repos-file", str(path), "--no-colour")
+    assert "owner/gone" in warnings and "2 repos" in output and "2 need you" in output
+    assert output.count("owner/other\n") == output.count("owner/repo\n") == 1
+    assert "\nYOU (2)\n" in output and "\nNOT YOU (2)\n" in output
+    assert "review it" in output and "reply to bob" in output
+
+    def failed_search(*args):
+        if "--author" in args:
+            return types.SimpleNamespace(returncode=1, stderr="search unavailable")
+        return mine_gh(*args)
+
+    github.side_effect = failed_search
+    result = json.loads(cli("--mine", "--repos-file", str(path), "--json")[0])
+    assert len(result["errors"]) == 2 and "search unavailable" in str(result["errors"]) and "gone" in str(result["errors"])
+    assert result["repos"] == ["owner/other", "owner/repo"] and result["counts"] == {"you": 1, "notyou": 2}
+
+    # Search can reach beyond the repository's first 50 and the 20 named reviewers.
+    # A PR closed since the search must stay out. Keep snoozes on PRs outside this view.
+    def older_matches(*args):
+        if "--author" in args:
+            return search_result(("owner/busy", 51), ("owner/busy", 52))
+        if "--review-requested" in args:
+            return search_result(("owner/busy", 53))
+        query = args[3]
+        if "pullRequests(" in query:
+            return repo_response([dict(pr(author=BOB), number=n) for n in range(1, 51)])
+        assert all(f"pullRequest(number: {n})" in query for n in (51, 52, 53))
+        extra = {"pr51": dict(pr(mergeable="CONFLICTING"), number=51, state="OPEN"),
+                 "pr52": dict(pr(), number=52, state="CLOSED"),
+                 "pr53": dict(pr(author=BOB), number=53, state="OPEN")}
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"repository": extra}}))
+
+    github.side_effect = older_matches
+    pr_watch.save_snoozes("owner/busy", {4: {"before"}})
+    result = json.loads(cli("--mine", "--repos-file", str(Path(folder) / "missing"), "--json")[0])
+    assert [(p["number"], p["steps"][0]["kind"]) for p in result["prs"]] == [(51, "update-base"), (53, "review")]
+    assert pr_watch.load_snoozes("owner/busy") == {4: {"before"}}
+
+    # Losing the extra page must not hide a repository's regular rows.
+    def failed_details(*args):
+        if "--author" in args:
+            return search_result(("owner/repo", 51))
+        if "--review-requested" in args:
+            return search_result()
+        if "pullRequest(number: 51)" in args[3]:
+            return types.SimpleNamespace(returncode=1, stderr="details unavailable")
+        return mine_gh(*args)
+
+    github.side_effect = failed_details
+    result = json.loads(cli("--mine", "--json")[0])
+    assert [p["number"] for p in result["prs"]] == [1, 3]
+    assert len(result["errors"]) == 1 and "details unavailable" in result["errors"][0]
+
+    # No repo and two failed searches is a failed refresh, not an empty inbox.
+    config.return_value = {}
+    github.side_effect = subprocess.TimeoutExpired("gh search prs", 60)
+    try:
+        cli("--mine", "--json")
+        raise AssertionError("expected a failed refresh")
+    except SystemExit as e:
+        assert "--author" in str(e) and "--review-requested" in str(e)
 print("ok")
