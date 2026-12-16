@@ -26,9 +26,7 @@ Use `--mine` to include open PRs the user wrote or was asked to review across Gi
 Use `--repo owner/name` or `--repos-file PATH` to replace the saved list for this run. The file has one
 `owner/name` per line and is read again on every refresh. Both options can be combined with `--mine`.
 Check `errors` for skipped lines, failed searches and unreadable repositories before reporting an empty list.
-Panes and scripts share GitHub reads for the refresh interval (normally five minutes). Use
-`--no-cache` for a direct read before acting on checks, mergeability or a possible rebase. Checks
-and conflicts can change while the PR timestamp and head commit stay the same.
+Use `--no-cache` for a direct read before acting on checks, mergeability or a possible rebase.
 The output schema is `pr-watch/1`; the README describes it. For each PR, read these fields:
 
 - `needs_you`, `summary`: the decision and the one-line sentence.

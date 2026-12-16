@@ -89,20 +89,15 @@ sources find it. Removing a repository from the file still leaves any matches fr
 
 ## Shared cache
 
-Panes and scripts using the same `gh` login and credential share GitHub reads automatically.
-Each run uses its own `--watch` interval (default 300 seconds) to decide when to check again.
-Press `r` in the pane to check now. Use `--no-cache` for a direct read, including checks and
-mergeability that may change without a PR update or a new head commit.
+Panes and scripts using the same `gh` credential share GitHub reads. Every `--watch` interval
+(default 300 seconds), or when you press `r`, PR watch checks open PRs and searches using ETags
+when available. [Authenticated 304 responses use no primary rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
+Search can omit ETags, so `--mine` can still use search quota on quiet refreshes.
 
-```sh
-python3 pr_watch.py --mine --json --no-cache
-```
-
-After the interval, PR watch checks each page of open PRs and searches with the last ETag when
-GitHub supplied one. [Authenticated 304 responses use no primary rate limit](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests).
-Search can omit ETags, so `--mine` can still use search quota on quiet refreshes. PR watch fetches
-GraphQL details in batches for missing PRs and those whose `updated_at` or head SHA changed.
-It recalculates actions, snoozes and notifications locally. A failed check is reported as an error.
+PR watch batches detail reads for new or changed PRs and rechecks any PR with a pending, queued
+or running head check, unknown mergeability, or a request for your review. Other PRs stay cached
+until their update time or head SHA changes. For a direct read, including a rerun of a previously
+finished check, use `--no-cache`.
 
 The cache lives in `${XDG_CACHE_HOME:-~/.cache}/pr-watch/`. A local credential fingerprint
 identifies the cached `gh api user` login. The token is never saved there. Each login folder holds
